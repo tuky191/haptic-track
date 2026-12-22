@@ -160,6 +160,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     ).also { cameraManager.setZoomTarget(it) }
                 } else null
 
+                // Drift as handed to the haptics; the UI shades the picture from the same values.
+                var shownDriftX = driftX
+                var shownDriftY = driftY
+
                 // Single updateTrackingStatus call per frame: guidance path or passthrough.
                 val mode = _uiState.value.guidanceMode
                 val guidanceActive = mode != GuidanceMode.OFF &&
@@ -179,7 +183,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     val a = guidanceEngine.assess(input)
                     zoomController.occupancyTarget = a.desiredOccupancy
                     val useBullseye = mode == GuidanceMode.HAPTIC || mode == GuidanceMode.BOTH
-                    hapticManager.updateTrackingStatus(effectiveStatus, if (useBullseye) a.driftX else driftX, if (useBullseye) a.driftY else driftY)
+                    if (useBullseye) { shownDriftX = a.driftX; shownDriftY = a.driftY }
+                    hapticManager.updateTrackingStatus(effectiveStatus, shownDriftX, shownDriftY)
                     if (mode == GuidanceMode.VOICE || mode == GuidanceMode.BOTH) {
                         voiceGuide.speak(guidanceEngine.throttle(a.cue, input.frameTimeMs))
                     }
@@ -205,7 +210,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         currentZoomRatio = targetZoom ?: current.currentZoomRatio,
                         lockedContour = if (effectiveStatus == TrackingStatus.LOCKED) contour else
                             if (effectiveStatus == TrackingStatus.LOST) current.lockedContour else emptyList(),
-                        sentryPhase = sentry?.phase ?: com.haptictrack.tracking.SentryPhase.OFF
+                        sentryPhase = sentry?.phase ?: com.haptictrack.tracking.SentryPhase.OFF,
+                        driftX = shownDriftX,
+                        driftY = shownDriftY,
+                        sentryInspectBox = sentry?.inspectingBox
                     )
                 }
             }
@@ -424,6 +432,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(hapticStrength = clamped) }
     }
 
+    fun setSubjectLightStrength(strength: Float) {
+        _uiState.update { it.copy(subjectLightStrength = strength.coerceIn(0f, 1f)) }
+    }
+
     fun cycleTrackingFilter() {
         val next = when (_uiState.value.trackingFilter) {
             TrackingFilter.ALL -> TrackingFilter.PERSON_ONLY
@@ -547,7 +559,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         guidanceEngine.reset()
         hapticManager.updateTrackingStatus(TrackingStatus.IDLE)
         _uiState.update {
-            TrackingUiState(status = TrackingStatus.IDLE, isRecording = false, captureMode = it.captureMode, stealthMode = it.stealthMode, isReady = it.isReady, ispStabilization = it.ispStabilization, gyroEis = it.gyroEis, gyroStrength = it.gyroStrength, adaptiveEis = it.adaptiveEis, leashEnabled = it.leashEnabled, oisCompensation = it.oisCompensation, translationEis = it.translationEis, horizonLock = it.horizonLock, fhd60Vdis = it.fhd60Vdis, trackingFilter = it.trackingFilter, hapticStrength = it.hapticStrength, sentryEnabled = it.sentryEnabled, sentryCriteria = it.sentryCriteria, sentryPhase = sentry?.phase ?: com.haptictrack.tracking.SentryPhase.OFF, guidanceMode = it.guidanceMode, framingTarget = it.framingTarget)
+            TrackingUiState(status = TrackingStatus.IDLE, isRecording = false, captureMode = it.captureMode, stealthMode = it.stealthMode, isReady = it.isReady, ispStabilization = it.ispStabilization, gyroEis = it.gyroEis, gyroStrength = it.gyroStrength, adaptiveEis = it.adaptiveEis, leashEnabled = it.leashEnabled, oisCompensation = it.oisCompensation, translationEis = it.translationEis, horizonLock = it.horizonLock, fhd60Vdis = it.fhd60Vdis, trackingFilter = it.trackingFilter, hapticStrength = it.hapticStrength, sentryEnabled = it.sentryEnabled, sentryCriteria = it.sentryCriteria, sentryPhase = sentry?.phase ?: com.haptictrack.tracking.SentryPhase.OFF, guidanceMode = it.guidanceMode, framingTarget = it.framingTarget, subjectLightStrength = it.subjectLightStrength)
         }
     }
 

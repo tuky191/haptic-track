@@ -1,6 +1,5 @@
 package com.haptictrack.ui
 
-import android.graphics.RectF
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import androidx.camera.view.PreviewView
@@ -8,8 +7,11 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.VectorConverter
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -51,6 +53,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -61,18 +64,24 @@ import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.LinearGradientShader
+import androidx.compose.ui.graphics.RadialGradientShader
+import androidx.compose.ui.graphics.ShaderBrush
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.scale
-import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.nativeCanvas
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.pointerInteropFilter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -90,6 +99,7 @@ import com.google.accompanist.permissions.rememberMultiplePermissionsState
 import com.haptictrack.tracking.CaptureMode
 import com.haptictrack.tracking.FramingTarget
 import com.haptictrack.tracking.GuidanceMode
+import com.haptictrack.tracking.SentryPhase
 import com.haptictrack.tracking.TrackingFilter
 import com.haptictrack.tracking.TrackingStatus
 import com.haptictrack.tracking.labelMatchesFilter
@@ -100,6 +110,7 @@ import com.haptictrack.ui.theme.HapticGreen
 import com.haptictrack.ui.theme.HapticRed
 import kotlin.math.abs
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 // ---------------------------------------------------------------------------
 // Coordinate Transform (FILL_CENTER)
@@ -209,57 +220,68 @@ fun CameraScreen(viewModel: CameraViewModel = viewModel()) {
 
         // --- Animations ---
 
-        val lockPulse = remember { Animatable(1f) }
-        var previousStatus by remember { mutableStateOf(TrackingStatus.IDLE) }
-        var previousLockedId by remember { mutableStateOf<Int?>(null) }
+        val light = remember { SubjectLightAnim() }
+        val lightPhase = when {
+            uiState.status == TrackingStatus.LOCKED && uiState.trackedObject != null -> LightPhase.LOCKED
+            uiState.status == TrackingStatus.LOST && uiState.trackedObject != null -> LightPhase.LOST
+            uiState.status == TrackingStatus.IDLE && uiState.sentryPhase == SentryPhase.INSPECTING &&
+                uiState.sentryInspectBox != null -> LightPhase.INSPECTING
+            else -> LightPhase.NONE
+        }
+        val lightBox = when (lightPhase) {
+            LightPhase.LOCKED, LightPhase.LOST -> uiState.trackedObject?.boundingBox
+            LightPhase.INSPECTING -> uiState.sentryInspectBox
+            LightPhase.NONE -> null
+        }
 
-        var reacquireBrightness by remember { mutableStateOf(0f) }
-        val reacquireColorBlend by animateFloatAsState(
-            targetValue = reacquireBrightness,
-            animationSpec = tween(300, easing = FastOutSlowInEasing),
-            label = "reacquireColor"
-        )
-
-        val lostOpacity by animateFloatAsState(
-            targetValue = if (uiState.status == TrackingStatus.LOST) 0f else 1f,
-            animationSpec = tween(
-                durationMillis = if (uiState.status == TrackingStatus.LOST) 2000 else 0,
-                easing = LinearEasing
-            ),
-            label = "lostFade"
-        )
-
-        val bracketOpacity by animateFloatAsState(
-            targetValue = when (uiState.status) {
-                TrackingStatus.LOCKED -> 1f
-                TrackingStatus.LOST -> lostOpacity
-                TrackingStatus.IDLE -> 1f
-                TrackingStatus.SEARCHING -> 0f
-            },
-            animationSpec = tween(200, easing = FastOutSlowInEasing),
-            label = "bracketOpacity"
-        )
-
-        LaunchedEffect(uiState.status, uiState.trackedObject?.id) {
-            val currentId = uiState.trackedObject?.id
-            val justLocked = uiState.status == TrackingStatus.LOCKED && previousStatus == TrackingStatus.IDLE
-            val justReacquired = uiState.status == TrackingStatus.LOCKED &&
-                (previousStatus == TrackingStatus.LOST || previousStatus == TrackingStatus.SEARCHING)
-            val idChanged = currentId != null && currentId != previousLockedId && uiState.status == TrackingStatus.LOCKED
-
-            if (justLocked || justReacquired || idChanged) {
-                lockPulse.snapTo(0.92f)
-                lockPulse.animateTo(1f, tween(200, easing = FastOutSlowInEasing))
+        LaunchedEffect(lightPhase) {
+            when (lightPhase) {
+                LightPhase.LOCKED, LightPhase.INSPECTING -> {
+                    // The one authored motion: the shade starts close in and the light opens outward.
+                    if (light.depth.value < 0.01f) light.spread.snapTo(LIGHT_ARRIVAL_SPREAD)
+                    launch { light.spread.animateTo(1f, tween(450, easing = FastOutSlowInEasing)) }
+                    light.depth.animateTo(
+                        if (lightPhase == LightPhase.LOCKED) 1f else 0.5f,
+                        tween(450, easing = FastOutSlowInEasing)
+                    )
+                }
+                LightPhase.LOST -> {
+                    // No subject to light: leave a faint, wide trace where it was last seen,
+                    // draining over the search timeout.
+                    launch { light.spread.animateTo(LIGHT_LOST_SPREAD, tween(300, easing = FastOutSlowInEasing)) }
+                    light.depth.animateTo(LIGHT_LOST_DEPTH, tween(300, easing = FastOutSlowInEasing))
+                    light.depth.animateTo(0f, tween(LOST_LINGER_MS, easing = LinearEasing))
+                }
+                LightPhase.NONE -> light.depth.animateTo(0f, tween(300, easing = FastOutSlowInEasing))
             }
+        }
 
-            if (justReacquired) {
-                reacquireBrightness = 1f
-                delay(300)
-                reacquireBrightness = 0f
-            }
+        // Follow the box with a critically damped spring so detector jitter doesn't shimmer.
+        LaunchedEffect(lightBox) {
+            val b = lightBox ?: return@LaunchedEffect
+            val target = Rect(b.left, b.top, b.right, b.bottom)
+            if (light.depth.value < 0.01f) light.box.snapTo(target)
+            else light.box.animateTo(target, spring(stiffness = Spring.StiffnessMedium))
+        }
 
-            previousStatus = uiState.status
-            previousLockedId = currentId
+        val driftShadeSpec = spring<Float>(stiffness = Spring.StiffnessLow)
+        val locked = lightPhase == LightPhase.LOCKED
+        val shadeX = animateFloatAsState(
+            if (locked) driftShade(uiState.driftX) else 0f, driftShadeSpec, label = "driftShadeX"
+        )
+        val shadeY = animateFloatAsState(
+            if (locked) driftShade(uiState.driftY) else 0f, driftShadeSpec, label = "driftShadeY"
+        )
+
+        val lost = uiState.status == TrackingStatus.LOST
+        val saturation by animateFloatAsState(
+            targetValue = if (lost) lostSaturation(uiState.subjectLightStrength) else 1f,
+            animationSpec = tween(if (lost) 300 else 250, easing = FastOutSlowInEasing),
+            label = "saturation"
+        )
+        val viewfinderFilter = remember(saturation) {
+            if (saturation >= 0.999f) null
+            else ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(saturation) })
         }
 
         // --- Zoom indicator fade-out ---
@@ -352,7 +374,8 @@ fun CameraScreen(viewModel: CameraViewModel = viewModel()) {
                         bitmap = bmp.asImageBitmap(),
                         contentDescription = null,
                         modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Crop
+                        contentScale = ContentScale.Crop,
+                        colorFilter = viewfinderFilter
                     )
                 }
             }
@@ -377,15 +400,8 @@ fun CameraScreen(viewModel: CameraViewModel = viewModel()) {
             }
 
             if (!uiState.stealthMode) {
-                // Tracking overlay (bounding boxes)
-                TrackingOverlay(
-                    state = uiState,
-                    bracketOpacity = bracketOpacity,
-                    lockScale = lockPulse.value,
-                    reacquireColorBlend = reacquireColorBlend,
-                    lostOpacity = lostOpacity,
-                    trackingFilter = uiState.trackingFilter
-                )
+                // Tracking overlay (subject light)
+                TrackingOverlay(state = uiState, light = light, shadeX = shadeX, shadeY = shadeY)
 
                 // Top HUD
                 val showZoomAlways = uiState.status == TrackingStatus.LOCKED || uiState.status == TrackingStatus.LOST
@@ -459,6 +475,7 @@ fun CameraScreen(viewModel: CameraViewModel = viewModel()) {
                         onToggleLeash = { viewModel.toggleLeash() },
                         onToggleOis = { viewModel.toggleOisCompensation() },
                         onHapticStrengthChange = { viewModel.setHapticStrength(it) },
+                        onSubjectLightChange = { viewModel.setSubjectLightStrength(it) },
                         onToggleSentry = { viewModel.toggleSentry() },
                         onSentryGenderCycle = { viewModel.cycleSentryGender() },
                         onSentryAgeCycle = { viewModel.cycleSentryAgeGroup() },
@@ -953,68 +970,141 @@ private fun CircleIconButton(
 // Tracking Overlay
 // ---------------------------------------------------------------------------
 
+private enum class LightPhase { NONE, INSPECTING, LOCKED, LOST }
+
+/** Animated subject-light state. Read only in the draw phase so it never recomposes the screen. */
+private class SubjectLightAnim {
+    /** Lit box in normalized picture coordinates. */
+    val box = Animatable(Rect.Zero, Rect.VectorConverter)
+    /** Share of the full scrim currently applied (1 = locked, 0.5 = sentry inspecting). */
+    val depth = Animatable(0f)
+    /** Multiplier on the light's radius. */
+    val spread = Animatable(1f)
+}
+
+private const val LIGHT_ARRIVAL_SPREAD = 0.6f
+private const val LIGHT_LOST_SPREAD = 1.6f
+private const val LIGHT_LOST_DEPTH = 0.35f
+/** Matches the re-acquisition timeout (maxFramesLost = 450 frames at ~30 fps). */
+private const val LOST_LINGER_MS = 15_000
+
+// Unit shaders, built once and placed with a draw transform — nothing is allocated per frame.
+// Stops ease in and out so no edge or shape is perceivable.
+private val scrimBrush = ShaderBrush(
+    RadialGradientShader(
+        center = Offset.Zero,
+        radius = 1f,
+        colors = listOf(0f, 0f, 0.16f, 0.5f, 0.84f, 1f).map { Color.Black.copy(alpha = it) },
+        colorStops = listOf(0f) + listOf(0f, 0.25f, 0.5f, 0.75f, 1f).map { LIGHT_CLEAR_CORE + (1f - LIGHT_CLEAR_CORE) * it }
+    )
+)
+private val liftBrush = ShaderBrush(
+    RadialGradientShader(
+        center = Offset.Zero,
+        radius = 1f,
+        colors = listOf(1f, 0.84f, 0.5f, 0.16f, 0f).map { Color.White.copy(alpha = it) }
+    )
+)
+private val driftColors = listOf(1f, 0.56f, 0.25f, 0.06f, 0f).map { Color.Black.copy(alpha = it) }
+private val driftBrushX = ShaderBrush(LinearGradientShader(Offset.Zero, Offset(1f, 0f), driftColors))
+private val driftBrushY = ShaderBrush(LinearGradientShader(Offset.Zero, Offset(0f, 1f), driftColors))
+
+/** How far past the detection box the idle lift reaches before it has fully faded. */
+private const val IDLE_LIFT_REACH = 0.75f
+
 @Composable
 private fun TrackingOverlay(
     state: TrackingUiState,
-    bracketOpacity: Float,
-    lockScale: Float,
-    reacquireColorBlend: Float,
-    lostOpacity: Float,
-    trackingFilter: TrackingFilter = TrackingFilter.ALL
+    light: SubjectLightAnim,
+    shadeX: State<Float>,
+    shadeY: State<Float>
 ) {
-    val isLocked = state.status == TrackingStatus.LOCKED
-    val isLost = state.status == TrackingStatus.LOST
-    val isIdle = state.status == TrackingStatus.IDLE
+    val minFeatherPx = with(LocalDensity.current) { 32.dp.toPx() }
+    val strength = state.subjectLightStrength
 
     Canvas(modifier = Modifier.fillMaxSize()) {
         val transform = computeFillCenterTransform(
             size.width, size.height,
             state.sourceImageWidth, state.sourceImageHeight
         )
+        val depth = light.depth.value
+        val box = light.box.value
+        val left = transform.toScreenX(box.left)
+        val top = transform.toScreenY(box.top)
+        val w = transform.toScreenX(box.right) - left
+        val h = transform.toScreenY(box.bottom) - top
+        val cx = left + w / 2f
+        val cy = top + h / 2f
 
-        if (isIdle) {
-            state.detectedObjects
-                .filter { labelMatchesFilter(it.label, trackingFilter) }
-                .forEach { obj ->
-                    drawIdleBrackets(obj.boundingBox, transform, bracketOpacity)
+        // Idle: a barely-there lift on each tappable detection.
+        val lift = idleLiftAlpha(strength) * (1f - depth)
+        if (state.status == TrackingStatus.IDLE && lift > 0f) {
+            for (obj in state.detectedObjects) {
+                if (!labelMatchesFilter(obj.label, state.trackingFilter)) continue
+                val b = obj.boundingBox
+                withTransform({
+                    translate(transform.toScreenX(b.centerX()), transform.toScreenY(b.centerY()))
+                    scale(
+                        b.width() * transform.mappedWidth * IDLE_LIFT_REACH,
+                        b.height() * transform.mappedHeight * IDLE_LIFT_REACH,
+                        pivot = Offset.Zero
+                    )
+                }) {
+                    drawRect(liftBrush, topLeft = Offset(-1f, -1f), size = Size(2f, 2f), alpha = lift)
                 }
-        } else if (isLocked && state.trackedObject != null) {
-            val color = lerp(HapticGreen, HapticCyan, reacquireColorBlend)
-                .copy(alpha = bracketOpacity)
-
-            val box = state.trackedObject.boundingBox
-            val (left, top, right, bottom) = mapBox(box, transform)
-            val cx = (left + right) / 2f
-            val cy = (top + bottom) / 2f
-
-            scale(lockScale, pivot = Offset(cx, cy)) {
-                drawRoundedGlow(left, top, right, bottom, color)
             }
-            // Sentry Phase 2: gender/age label above the locked subject.
-            state.trackedObject.faceAttributes?.let { attr ->
+        }
+
+        // Locked / inspecting / lost trace: the scene falls back, the subject's region stays clear.
+        val scrim = scrimAlpha(strength) * depth
+        if (scrim > 0f && w > 0f && h > 0f) {
+            val spread = light.spread.value
+            val rx = lightRadius(w, minOf(w, h), minFeatherPx) * spread
+            val ry = lightRadius(h, minOf(w, h), minFeatherPx) * spread
+            withTransform({
+                translate(cx, cy)
+                scale(rx, ry, pivot = Offset.Zero)
+            }) {
+                drawRect(
+                    scrimBrush,
+                    topLeft = Offset(-cx / rx, -cy / ry),
+                    size = Size(size.width / rx, size.height / ry),
+                    alpha = scrim
+                )
+            }
+
+            // Drifting: deeper on the side to pan away from, fading to nothing at the subject.
+            val extra = scrim * DRIFT_EXTRA_DEPTH
+            val sx = shadeX.value
+            if (sx != 0f) {
+                val edge = if (sx > 0f) 0f else size.width
+                withTransform({
+                    translate(left = edge)
+                    scale(cx.coerceIn(0f, size.width) - edge, 1f, pivot = Offset.Zero)
+                }) {
+                    drawRect(driftBrushX, size = Size(1f, size.height), alpha = extra * abs(sx))
+                }
+            }
+            val sy = shadeY.value
+            if (sy != 0f) {
+                val edge = if (sy > 0f) 0f else size.height
+                withTransform({
+                    translate(top = edge)
+                    scale(1f, cy.coerceIn(0f, size.height) - edge, pivot = Offset.Zero)
+                }) {
+                    drawRect(driftBrushY, size = Size(size.width, 1f), alpha = extra * abs(sy))
+                }
+            }
+        }
+
+        // Sentry Phase 2: gender/age label above the locked subject.
+        if (state.status == TrackingStatus.LOCKED) {
+            state.trackedObject?.faceAttributes?.let { attr ->
                 val ageText = attr.ageBucket.ifEmpty { attr.age.toString() }
-                drawAttributeLabel("${attr.genderLabel} · $ageText", left, top, bracketOpacity)
+                drawAttributeLabel("${attr.genderLabel} · $ageText", left.coerceIn(0f, size.width), top)
             }
-        } else if (isLost && state.trackedObject != null && lostOpacity > 0.01f) {
-            val color = HapticRed.copy(alpha = lostOpacity * 0.7f)
-            val (ll, lt, lr, lb) = mapBox(state.trackedObject.boundingBox, transform)
-            drawRoundedGlow(ll, lt, lr, lb, color)
         }
     }
-}
-
-private val outerGlowPaint = android.graphics.Paint().apply {
-    style = android.graphics.Paint.Style.STROKE
-    isAntiAlias = true
-    strokeWidth = 30f
-    maskFilter = android.graphics.BlurMaskFilter(40f, android.graphics.BlurMaskFilter.Blur.NORMAL)
-}
-
-private val innerGlowPaint = android.graphics.Paint().apply {
-    style = android.graphics.Paint.Style.STROKE
-    isAntiAlias = true
-    strokeWidth = 15f
-    maskFilter = android.graphics.BlurMaskFilter(20f, android.graphics.BlurMaskFilter.Blur.NORMAL)
 }
 
 private val attrLabelPaint = android.graphics.Paint().apply {
@@ -1025,68 +1115,9 @@ private val attrLabelPaint = android.graphics.Paint().apply {
     setShadowLayer(6f, 0f, 0f, android.graphics.Color.BLACK)
 }
 
-private fun DrawScope.drawAttributeLabel(text: String, left: Float, top: Float, alpha: Float) {
-    attrLabelPaint.alpha = (alpha * 255f).toInt().coerceIn(0, 255)
+private fun DrawScope.drawAttributeLabel(text: String, left: Float, top: Float) {
     val y = (top - 14f).coerceAtLeast(40f)
     drawContext.canvas.nativeCanvas.drawText(text, left, y, attrLabelPaint)
-}
-
-private fun DrawScope.drawRoundedGlow(
-    left: Float, top: Float, right: Float, bottom: Float,
-    color: Color
-) {
-    val nativeCanvas = drawContext.canvas.nativeCanvas
-    val w = right - left
-    val h = bottom - top
-    val cornerRadius = minOf(w, h) * 0.25f
-    val rect = android.graphics.RectF(left, top, right, bottom)
-
-    outerGlowPaint.color = color.copy(alpha = color.alpha * 0.20f).toArgb()
-    nativeCanvas.drawRoundRect(rect, cornerRadius, cornerRadius, outerGlowPaint)
-
-    innerGlowPaint.color = color.copy(alpha = color.alpha * 0.30f).toArgb()
-    nativeCanvas.drawRoundRect(rect, cornerRadius, cornerRadius, innerGlowPaint)
-}
-
-private fun scaledStroke(boxWidthPx: Float, boxHeightPx: Float): Float {
-    return (minOf(boxWidthPx, boxHeightPx) * 0.008f).coerceIn(2f, 6f)
-}
-
-private fun DrawScope.mapBox(
-    box: RectF,
-    transform: FillCenterTransform
-): FloatArray {
-    return floatArrayOf(
-        transform.toScreenX(box.left).coerceIn(0f, size.width),
-        transform.toScreenY(box.top).coerceIn(0f, size.height),
-        transform.toScreenX(box.right).coerceIn(0f, size.width),
-        transform.toScreenY(box.bottom).coerceIn(0f, size.height)
-    )
-}
-
-private fun DrawScope.drawBracketLines(
-    left: Float, top: Float, right: Float, bottom: Float,
-    cornerLen: Float, color: Color, strokeWidth: Float
-) {
-    drawLine(color, Offset(left, top), Offset(left + cornerLen, top), strokeWidth)
-    drawLine(color, Offset(left, top), Offset(left, top + cornerLen), strokeWidth)
-    drawLine(color, Offset(right, top), Offset(right - cornerLen, top), strokeWidth)
-    drawLine(color, Offset(right, top), Offset(right, top + cornerLen), strokeWidth)
-    drawLine(color, Offset(left, bottom), Offset(left + cornerLen, bottom), strokeWidth)
-    drawLine(color, Offset(left, bottom), Offset(left, bottom - cornerLen), strokeWidth)
-    drawLine(color, Offset(right, bottom), Offset(right - cornerLen, bottom), strokeWidth)
-    drawLine(color, Offset(right, bottom), Offset(right, bottom - cornerLen), strokeWidth)
-}
-
-private fun DrawScope.drawIdleBrackets(box: RectF, transform: FillCenterTransform, opacity: Float) {
-    val (left, top, right, bottom) = mapBox(box, transform)
-    val w = right - left
-    val h = bottom - top
-    val cornerLen = minOf(w, h) * 0.15f
-    val stroke = scaledStroke(w, h) * 0.6f
-    val color = Color.White.copy(alpha = 0.5f * opacity)
-
-    drawBracketLines(left, top, right, bottom, cornerLen, color, stroke)
 }
 
 // ---------------------------------------------------------------------------
@@ -1107,6 +1138,7 @@ private fun DebugBottomSheet(
     onToggleLeash: () -> Unit,
     onToggleOis: () -> Unit,
     onHapticStrengthChange: (Float) -> Unit,
+    onSubjectLightChange: (Float) -> Unit,
     onToggleSentry: () -> Unit,
     onSentryGenderCycle: () -> Unit,
     onSentryAgeCycle: () -> Unit,
@@ -1208,6 +1240,48 @@ private fun DebugBottomSheet(
                     Slider(
                         value = uiState.hapticStrength,
                         onValueChange = onHapticStrengthChange,
+                        modifier = Modifier.weight(1f).height(32.dp),
+                        colors = SliderDefaults.colors(
+                            thumbColor = Color.White,
+                            activeTrackColor = Color.White.copy(alpha = 0.5f),
+                            inactiveTrackColor = Color.White.copy(alpha = 0.12f)
+                        )
+                    )
+                    Text("Max", color = Color.White.copy(alpha = 0.35f), fontSize = 11.sp)
+                }
+            }
+
+            Spacer(Modifier.height(8.dp))
+
+            Text(
+                text = "VIEWFINDER",
+                color = Color.White.copy(alpha = 0.4f),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 1.5.sp,
+                modifier = Modifier.padding(horizontal = 24.dp, vertical = 8.dp)
+            )
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "Subject light",
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    modifier = Modifier.weight(0.35f)
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(0.65f)
+                ) {
+                    Text("Off", color = Color.White.copy(alpha = 0.35f), fontSize = 11.sp)
+                    Slider(
+                        value = uiState.subjectLightStrength,
+                        onValueChange = onSubjectLightChange,
                         modifier = Modifier.weight(1f).height(32.dp),
                         colors = SliderDefaults.colors(
                             thumbColor = Color.White,

@@ -146,4 +146,11 @@ data class TrackingUiState(
     val guidanceMode: GuidanceMode = GuidanceMode.OFF,
     /** What the framing coach composes around. */
     val framingTarget: FramingTarget = FramingTarget.FULL_BODY,
+    /** Subject drift from the framing target, as sent to the haptics: [-1,1], +x right, +y down. */
+    val driftX: Float = 0f,
+    val driftY: Float = 0f,
+    /** Box of the candidate the sentry is inspecting; null unless INSPECTING. */
+    val sentryInspectBox: RectF? = null,
+    /** Subject-light indicator strength 0.0–1.0 (0 = no on-screen tracking indicator). */
+    val subjectLightStrength: Float = 0.30f,
 )
