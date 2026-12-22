@@ -1354,17 +1354,24 @@ class ReacquisitionEngine(
                    (sizeScore * baseSizeW) +
                    (colorScore * baseColorW)
         } else {
-            // No embedding fallback: position + size only
-            val basePosW = 0.50f * positionConfidence
-            val baseSizeW = 0.25f
-            val redistributed = 0.50f * (1f - positionConfidence)
-            val effSizeW = baseSizeW + redistributed * 0.6f
-            val baseBonus = 0.25f + redistributed * 0.4f
-
-            return (positionScore * basePosW) +
-                   (sizeScore * effSizeW) +
-                   baseBonus +
-                   0f
+            // No identity signal at all (no face, OSNet or gallery embedding to
+            // compare): the only evidence that this is the locked object is
+            // continuity — same category, near where it was, about the same
+            // size, shortly after it was lost. That evidence expires with
+            // [positionConfidence]: once the camera has had time to move, a
+            // same-category detection somewhere in frame says nothing.
+            //
+            // #202: the old formula moved the decayed position weight into the
+            // size term and a constant, so at positionConfidence = 0 the score
+            // was 0.45 + 0.55 * sizeScore — never below minScoreThreshold — while
+            // the position and size gates had expanded to 1.5 and 6x. Any
+            // same-category candidate was re-locked ~1s after the loss. The
+            // branches above redistribute decayed position weight to an identity
+            // signal; here there is none to receive it, so the whole continuity
+            // score decays instead. At positionConfidence = 1 this is the old
+            // formula unchanged.
+            val continuity = (positionScore * 0.50f) + (sizeScore * 0.25f) + 0.25f
+            return continuity * positionConfidence
         }
     }
 

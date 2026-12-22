@@ -225,22 +225,92 @@ class ReacquisitionEngineTest {
     }
 
     @Test
-    fun `reacquires distant same-label object after many lost frames`() {
-        // This is THE key scenario: camera panned away and back
+    fun `reacquires distant object after many lost frames when the embedding matches`() {
+        // This is THE key scenario: camera panned away and back. Position no
+        // longer says anything, so identity has to come from the embedding.
         val box = RectF(0.4f, 0.4f, 0.6f, 0.6f) // center of frame
-        engine.lock(42, box, "Food")
+        val emb = floatArrayOf(1f, 0f, 0f, 0f)
+        engine.lock(42, box, "Food", emb)
 
         // Lose for enough frames that position decays
         repeat(engine.positionDecayFrames) { engine.processFrame(emptyList()) }
 
-        // Object reappears at totally different position but same label + similar size
+        // Object reappears at totally different position, similar size, same appearance
         val detections = listOf(
-            obj(id = 192, left = 0.1f, top = 0.7f, right = 0.3f, bottom = 0.9f, label = "Food")
+            obj(id = 192, left = 0.1f, top = 0.7f, right = 0.3f, bottom = 0.9f, label = "Food",
+                embedding = floatArrayOf(0.95f, 0.1f, 0.05f, 0f))
         )
 
         val result = processFramesUntilReacquire(detections)
-        assertNotNull("Should reacquire distant same-label object after position decay", result)
+        assertNotNull("Should reacquire distant object after position decay on embedding match", result)
         assertEquals(192, result!!.id)
+    }
+
+    // --- No identity signal: continuity evidence expires (#202) ---
+
+    @Test
+    fun `does not reacquire distant object after position decay without any identity signal (#202)`() {
+        // Empty gallery (lock before the first frame, or augmentation returned
+        // nothing). Until #202 this test asserted the opposite: the fallback score
+        // was 0.45 + 0.55 * sizeScore once position had decayed, so ANY
+        // same-category detection anywhere in frame was re-locked.
+        val box = RectF(0.4f, 0.4f, 0.6f, 0.6f)
+        engine.lock(42, box, "Food")
+        repeat(engine.positionDecayFrames) { engine.processFrame(emptyList()) }
+
+        val detections = listOf(
+            obj(id = 192, left = 0.1f, top = 0.7f, right = 0.3f, bottom = 0.9f, label = "Food")
+        )
+        repeat(20) {
+            assertNull("No identity signal and no position evidence — must not re-lock",
+                engine.processFrame(detections))
+        }
+    }
+
+    @Test
+    fun `no-identity fallback score decays to zero with position confidence (#202)`() {
+        val box = RectF(0.4f, 0.4f, 0.6f, 0.6f)
+        engine.lock(42, box, "cup")
+        // Same place, same size: the best possible continuity candidate.
+        val candidate = obj(id = 55, left = 0.4f, top = 0.4f, right = 0.6f, bottom = 0.6f, label = "cup")
+
+        engine.processFrame(emptyList())
+        val early = engine.scoreCandidate(candidate, engine.lastKnownBox!!)!!
+        assertTrue("Right after the loss a same-place same-size candidate passes: $early",
+            early >= engine.minScoreThreshold)
+
+        repeat(engine.positionDecayFrames / 2) { engine.processFrame(emptyList()) }
+        val mid = engine.scoreCandidate(candidate, engine.lastKnownBox!!)!!
+        assertTrue("Score must fall as position confidence decays: early=$early mid=$mid", mid < early)
+
+        repeat(engine.positionDecayFrames) { engine.processFrame(emptyList()) }
+        val late = engine.scoreCandidate(candidate, engine.lastKnownBox!!)!!
+        assertEquals("No continuity evidence left once position confidence is 0", 0f, late, 1e-6f)
+    }
+
+    @Test
+    fun `person lock with OSNet but empty gallery is decided by OSNet after position decay (#202)`() {
+        // The #107 shape: augmentation returned no MNV3 gallery, OSNet reference exists.
+        val reId = floatArrayOf(1f, 0f, 0f, 0f)
+        fun simVec(sim: Float) = floatArrayOf(sim, kotlin.math.sqrt(1f - sim * sim), 0f, 0f)
+        engine.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "person", emptyList(), reIdEmbedding = reId)
+        repeat(engine.positionDecayFrames) { engine.processFrame(emptyList()) }
+
+        // A stranger whose OSNet embedding was not computed: nothing to go on.
+        val noReId = listOf(obj(id = 77, left = 0.1f, top = 0.7f, right = 0.3f, bottom = 0.9f, label = "person"))
+        repeat(5) { assertNull(engine.processFrame(noReId)) }
+
+        // A stranger with OSNet below the floor: rejected on identity.
+        val stranger = listOf(obj(id = 78, left = 0.1f, top = 0.7f, right = 0.3f, bottom = 0.9f,
+            label = "person", reIdEmbedding = simVec(0.30f)))
+        repeat(5) { assertNull(engine.processFrame(stranger)) }
+
+        // The subject: strong OSNet match, anywhere in frame.
+        val subject = listOf(obj(id = 79, left = 0.1f, top = 0.7f, right = 0.3f, bottom = 0.9f,
+            label = "person", reIdEmbedding = simVec(0.85f)))
+        val result = processFramesUntilReacquire(subject)
+        assertNotNull("OSNet match re-locks without an MNV3 gallery", result)
+        assertEquals(79, result!!.id)
     }
 
     @Test

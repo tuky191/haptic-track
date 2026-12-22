@@ -943,7 +943,12 @@ class ObjectTracker(
             // --- Embedding pipeline (async): use previous frame's results, kick off current ---
             val hasDirectMatch = reacquisition.lockedId != null &&
                 tracked.any { it.id == reacquisition.lockedId }
-            val needEmbeddings = reacquisition.hasEmbeddings &&
+            // #202: a lock can have an OSNet reference but an empty MNV3 gallery
+            // (augmentation returned nothing, #107). Candidates still need their
+            // OSNet/face embeddings then, or the engine has no identity signal.
+            val hasIdentityReference = reacquisition.hasEmbeddings ||
+                reacquisition.lockedReIdEmbedding != null
+            val needEmbeddings = hasIdentityReference &&
                 reacquisition.isSearching && !hasDirectMatch
 
             // YOLOv8 label enrichment skipped during search — person/not-person gate
@@ -1013,7 +1018,7 @@ class ObjectTracker(
                 // same ID on consecutive frames — the same bad candidate used to cost ~23ms
                 // every frame because its sim never crossed the override threshold and
                 // the engine rejected it, leaving it "needsSync" again next frame.
-                val withSyncFallback = if (reacquisition.hasEmbeddings) {
+                val withSyncFallback = if (hasIdentityReference) {
                     val refBox = reacquisition.lastKnownBox
                     val lockedIsPerson = reacquisition.lockedIsPerson
                     // Find same-category candidates missing embeddings
