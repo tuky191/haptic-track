@@ -87,6 +87,9 @@ class SentryController(
         State.MATCHED -> SentryPhase.MATCHED
     }
 
+    /** Latest box of the candidate under inspection (for the UI); null unless inspecting. */
+    val inspectingBox: RectF? get() = if (state == State.INSPECTING) inspectBox else null
+
     private var inspectKey: String? = null
     private var inspectBox: RectF? = null         // latest candidate box (zoomed frame)
     private var inspectStartBox: RectF? = null    // box at inspect start (wide zoom) — used for cooldown
