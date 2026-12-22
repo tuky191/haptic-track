@@ -270,6 +270,44 @@ class SessionRosterTest {
     }
 
     @Test
+    fun `lock slot keeps its lock-time seed when the gallery overflows`() {
+        // #188: the seed is the only sample known to be the locked person.
+        // FIFO eviction dropped it after MAX_GALLERY_PER_SLOT augmentations,
+        // leaving the slot defined purely by later VT-crop samples.
+        val roster = SessionRoster()
+        roster.seedLock(face = unit(0), body = unit(0), frameIdx = 0)
+        val extra = SessionRoster.MAX_GALLERY_PER_SLOT + 3
+        for (i in 1..extra) {
+            roster.augmentLock(face = unit(i), body = unit(i), frameIdx = i)
+        }
+
+        val lock = roster.lockSlot!!
+        assertEquals(SessionRoster.MAX_GALLERY_PER_SLOT, lock.bodyGallery.size)
+        assertEquals(SessionRoster.MAX_GALLERY_PER_SLOT, lock.faceGallery.size)
+        assertEquals("seed body still matches", 1f, lock.bestBodySim(unit(0)), 1e-6f)
+        assertEquals("seed face still matches", 1f, lock.bestFaceSim(unit(0)), 1e-6f)
+        assertEquals("newest sample kept", 1f, lock.bestBodySim(unit(extra)), 1e-6f)
+        assertEquals("oldest augmentation evicted", 0f, lock.bestBodySim(unit(1)), 1e-6f)
+    }
+
+    @Test
+    fun `non-lock slot galleries stay FIFO`() {
+        val roster = SessionRoster()
+        roster.seedLock(face = null, body = unit(0), frameIdx = 0)
+        // One bystander whose body drifts gradually: each sample merges into the
+        // same slot (cos to the previous sample >= BODY_MERGE_THRESHOLD).
+        val steps = SessionRoster.MAX_GALLERY_PER_SLOT + 2
+        for (i in 0 until steps) {
+            val a = 0.95f - 0.02f * i
+            roster.observePerson(face = null, body = mix(1, 2, a), frameIdx = i)
+        }
+        assertEquals(1, roster.nonLockCount)
+        val slot = roster.slots.first { !it.isLock }
+        assertEquals(SessionRoster.MAX_GALLERY_PER_SLOT, slot.bodyGallery.size)
+        assertTrue("first sample evicted", slot.bestBodySim(mix(1, 2, 0.95f)) < 0.9999f)
+    }
+
+    @Test
     fun `LRU eviction removes oldest non-lock slot when full`() {
         val roster = SessionRoster()
         roster.seedLock(face = unit(0), body = unit(0), frameIdx = 0)

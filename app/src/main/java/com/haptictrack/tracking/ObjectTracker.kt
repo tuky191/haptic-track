@@ -644,6 +644,7 @@ class ObjectTracker(
                             // Use fallback: during confirmed tracking, even an unmasked
                             // embedding is better than no embedding for gallery diversity
                             val emb = appearanceEmbedder.embedWithFallback(bitmap, rawBox)
+                            var cropNearLock = false
                             if (emb != null) {
                                 // Two-gate accumulation. Both must hold:
                                 //   1. Diverse from the existing centroid — don't add near-
@@ -675,6 +676,7 @@ class ObjectTracker(
                                 val centroidSim = reacquisition.centroidSimilarity(emb)
                                 val lockSim = reacquisition.bestLockGallerySimilarity(emb)
                                 val lockSimFloor = reacquisition.lockSelfFloor
+                                cropNearLock = lockSim > lockSimFloor
                                 val boxStr = "%.2f,%.2f,%.2f,%.2f".format(rawBox.left, rawBox.top, rawBox.right, rawBox.bottom)
                                 if (centroidSim < 0.92f && lockSim > lockSimFloor) {
                                     reacquisition.addEmbedding(emb)
@@ -685,23 +687,27 @@ class ObjectTracker(
                                     debugCapture.log("ACCUM skip vtFrame=$vtConfirmedFrames gallery=${reacquisition.embeddingGallery.size} lockSim=${"%.3f".format(lockSim)} floor=${"%.3f".format(lockSimFloor)} centroidSim=${"%.3f".format(centroidSim)} box=[$boxStr] ($why)")
                                 }
                             }
-                            // Progressive face embedding: try to capture face during tracking
-                            // Use rawBox (rotated-image coords) since bitmap is the rotated image
-                            if (reacquisition.lockedFaceEmbedding == null && reacquisition.lockedReIdEmbedding != null) {
-                                val faceEmb = faceEmbedder.embedFace(bitmap, rawBox)
-                                if (faceEmb != null) reacquisition.addFaceEmbedding(faceEmb)
-                            }
-
-                            // Augment the SessionRoster's lock-slot body gallery (#108)
-                            // every 5 confirmed VT frames. Without this the lock slot
-                            // stays at 1 body sample from seedLock while non-lock slots
-                            // accumulate continuously, creating an asymmetric ROSTER_REJECT
-                            // disadvantage for the locked subject.
-                            if (vtConfirmedFrames % 5 == 0 &&
+                            // Augment the SessionRoster's lock-slot body gallery (#108).
+                            // Without this the lock slot stays at 1 body sample from
+                            // seedLock while non-lock slots accumulate continuously,
+                            // creating an asymmetric ROSTER_REJECT disadvantage for the
+                            // locked subject.
+                            //
+                            // The VT crop is not proof of identity (#188): it is taken
+                            // only when the same crop passed the appearance gate above
+                            // and its body embedding passes the engine's seed gate. The
+                            // first face is captured from the crop under the same
+                            // condition — it becomes the permanent locked face.
+                            // rawBox is in rotated-image coords, matching bitmap.
+                            if (cropNearLock &&
                                 reacquisition.lockedIsPerson &&
                                 reacquisition.lockedReIdEmbedding != null) {
                                 val lockBodyEmb = personReId.embed(bitmap, rawBox)
-                                if (lockBodyEmb != null) reacquisition.augmentLockReId(lockBodyEmb)
+                                if (lockBodyEmb != null && reacquisition.augmentLockReId(lockBodyEmb) &&
+                                    reacquisition.lockedFaceEmbedding == null) {
+                                    val faceEmb = faceEmbedder.embedFace(bitmap, rawBox)
+                                    if (faceEmb != null) reacquisition.addFaceEmbedding(faceEmb)
+                                }
                             }
                         }
 
