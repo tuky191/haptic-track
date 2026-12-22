@@ -1624,6 +1624,143 @@ class ReacquisitionEngineTest {
         assertEquals(55, result!!.id)
     }
 
+    @Test
+    fun `ratio test uses face when both candidates have one (#206)`() {
+        // Two people with near-identical body re-ID (0.70 vs 0.68 — normal on
+        // device) but faces that separate them cleanly (0.75 vs 0.45).
+        val ref = floatArrayOf(1f, 0f, 0f, 0f)
+        engine.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "person", listOf(ref),
+            reIdEmbedding = ref, faceEmbedding = ref)
+        repeat(2) { engine.processFrame(emptyList()) }
+
+        fun simVec(sim: Float) = floatArrayOf(sim, kotlin.math.sqrt(1f - sim * sim), 0f, 0f)
+        val subject = obj(id = 55, left = 0.42f, top = 0.42f, right = 0.62f, bottom = 0.62f,
+            label = "person", embedding = simVec(0.9f),
+            reIdEmbedding = simVec(0.70f), faceEmbedding = simVec(0.75f))
+        val other = obj(id = 66, left = 0.38f, top = 0.38f, right = 0.58f, bottom = 0.58f,
+            label = "person", embedding = simVec(0.9f),
+            reIdEmbedding = simVec(0.68f), faceEmbedding = simVec(0.45f))
+
+        // Old code compared OSNet only: 0.68 / 0.70 = 0.97 > 0.85 → rejected.
+        val result = engine.findBestCandidate(listOf(subject, other))
+        assertNotNull("Face separates the two (0.45 / 0.75 = 0.6) — not ambiguous", result)
+        assertEquals(55, result!!.id)
+    }
+
+    @Test
+    fun `ratio test rejects when face and body are both near-ties (#206)`() {
+        val ref = floatArrayOf(1f, 0f, 0f, 0f)
+        engine.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "person", listOf(ref),
+            reIdEmbedding = ref, faceEmbedding = ref)
+        repeat(2) { engine.processFrame(emptyList()) }
+
+        fun simVec(sim: Float) = floatArrayOf(sim, kotlin.math.sqrt(1f - sim * sim), 0f, 0f)
+        val a = obj(id = 55, left = 0.42f, top = 0.42f, right = 0.62f, bottom = 0.62f,
+            label = "person", embedding = simVec(0.9f),
+            reIdEmbedding = simVec(0.80f), faceEmbedding = simVec(0.62f))
+        val b = obj(id = 66, left = 0.38f, top = 0.38f, right = 0.58f, bottom = 0.58f,
+            label = "person", embedding = simVec(0.5f),
+            reIdEmbedding = simVec(0.78f), faceEmbedding = simVec(0.58f))
+
+        // MNV3 differs a lot (0.9 vs 0.5) but is not a person-identity signal and
+        // must not clear a pair that face and OSNet both call a tie.
+        assertNull("Face 0.58/0.62 and body 0.78/0.80 are both near-ties — ambiguous",
+            engine.findBestCandidate(listOf(a, b)))
+    }
+
+    @Test
+    fun `ratio test accepts when body separates a face near-tie (#206)`() {
+        val ref = floatArrayOf(1f, 0f, 0f, 0f)
+        engine.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "person", listOf(ref),
+            reIdEmbedding = ref, faceEmbedding = ref)
+        repeat(2) { engine.processFrame(emptyList()) }
+
+        fun simVec(sim: Float) = floatArrayOf(sim, kotlin.math.sqrt(1f - sim * sim), 0f, 0f)
+        val a = obj(id = 55, left = 0.42f, top = 0.42f, right = 0.62f, bottom = 0.62f,
+            label = "person", embedding = simVec(0.9f),
+            reIdEmbedding = simVec(0.80f), faceEmbedding = simVec(0.62f))
+        val b = obj(id = 66, left = 0.38f, top = 0.38f, right = 0.58f, bottom = 0.58f,
+            label = "person", embedding = simVec(0.9f),
+            reIdEmbedding = simVec(0.50f), faceEmbedding = simVec(0.58f))
+
+        val result = engine.findBestCandidate(listOf(a, b))
+        assertNotNull("Body 0.50 / 0.80 separates them in the winner's favour", result)
+        assertEquals(55, result!!.id)
+    }
+
+    @Test
+    fun `ratio test does not compare OSNet against MobileNetV3 (#206)`() {
+        // Winner has OSNet (0.72) and a strong MNV3 match (0.90). The rival has no
+        // OSNet embedding, only MNV3 at 0.70.
+        val ref = floatArrayOf(1f, 0f, 0f, 0f)
+        engine.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "person", listOf(ref), reIdEmbedding = ref)
+        repeat(2) { engine.processFrame(emptyList()) }
+
+        fun simVec(sim: Float) = floatArrayOf(sim, kotlin.math.sqrt(1f - sim * sim), 0f, 0f)
+        val withReId = obj(id = 55, left = 0.42f, top = 0.42f, right = 0.62f, bottom = 0.62f,
+            label = "person", embedding = simVec(0.9f), reIdEmbedding = simVec(0.72f))
+        val mnv3Only = obj(id = 66, left = 0.38f, top = 0.38f, right = 0.58f, bottom = 0.58f,
+            label = "person", embedding = simVec(0.70f))
+
+        // Old code: OSNet 0.72 (winner) vs MNV3 0.70 (rival) = 0.97 → rejected, a
+        // ratio of two unrelated scales. Like with like is MNV3: 0.70 / 0.90 = 0.78.
+        val result = engine.findBestCandidate(listOf(withReId, mnv3Only))
+        assertNotNull("MNV3 0.70 vs 0.90 is not a near-tie", result)
+        assertEquals(55, result!!.id)
+    }
+
+    @Test
+    fun `ratio test checks the closest identity rival even when it ranks third on score (#206)`() {
+        val ref = floatArrayOf(1f, 0f, 0f, 0f)
+        val hist = FloatArray(8) { if (it == 0) 1f else 0f }
+        val otherHist = FloatArray(8) { if (it == 7) 1f else 0f }
+        engine.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "chair", listOf(ref), colorHist = hist)
+        repeat(2) { engine.processFrame(emptyList()) }
+
+        fun simVec(sim: Float) = floatArrayOf(sim, kotlin.math.sqrt(1f - sim * sim), 0f, 0f)
+        val winner = obj(id = 55, left = 0.41f, top = 0.41f, right = 0.61f, bottom = 0.61f,
+            label = "chair", embedding = simVec(0.90f), colorHistogram = hist)
+        // Second on score (right next to the last position) but clearly a different object.
+        val nearby = obj(id = 66, left = 0.42f, top = 0.42f, right = 0.62f, bottom = 0.62f,
+            label = "couch", embedding = simVec(0.55f), colorHistogram = hist)
+        // Third on score (far away, different size) but an identity near-tie with the winner.
+        val twin = obj(id = 77, left = 0.05f, top = 0.05f, right = 0.15f, bottom = 0.15f,
+            label = "chair", embedding = simVec(0.88f), colorHistogram = otherHist)
+
+        val scores = listOf(winner, nearby, twin).map { engine.scoreCandidate(it, engine.lastKnownBox!!)!! }
+        assertTrue("Test setup: expected score order winner > nearby > twin, got $scores",
+            scores[0] > scores[1] && scores[1] > scores[2])
+
+        // Old code only looked at the score runner-up: 0.55 / 0.90 → accepted.
+        assertNull("Twin at 0.88 vs 0.90 is an identity near-tie",
+            engine.findBestCandidate(listOf(winner, nearby, twin)))
+    }
+
+    @Test
+    fun `ratio test rejects when a rival has the higher similarity in the same signal (#206)`() {
+        // The score winner sits at the last known position with matching color; the
+        // rival is far away but has the clearly higher embedding similarity. The
+        // identity signal contradicts the score order → wait, don't commit.
+        val ref = floatArrayOf(1f, 0f, 0f, 0f)
+        val hist = FloatArray(8) { if (it == 0) 1f else 0f }
+        val otherHist = FloatArray(8) { if (it == 7) 1f else 0f }
+        engine.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "chair", listOf(ref), colorHist = hist)
+        repeat(2) { engine.processFrame(emptyList()) }
+
+        fun simVec(sim: Float) = floatArrayOf(sim, kotlin.math.sqrt(1f - sim * sim), 0f, 0f)
+        val scoreWinner = obj(id = 55, left = 0.4f, top = 0.4f, right = 0.6f, bottom = 0.6f,
+            label = "couch", embedding = simVec(0.55f), colorHistogram = hist)
+        val simWinner = obj(id = 66, left = 0.05f, top = 0.05f, right = 0.15f, bottom = 0.15f,
+            label = "chair", embedding = simVec(0.80f), colorHistogram = otherHist)
+
+        val s1 = engine.scoreCandidate(scoreWinner, engine.lastKnownBox!!)!!
+        val s2 = engine.scoreCandidate(simWinner, engine.lastKnownBox!!)!!
+        assertTrue("Test setup: lower-sim candidate should win on score ($s1 vs $s2)", s1 > s2)
+
+        assertNull("Rival's MNV3 sim 0.80 beats the score winner's 0.55 — contested",
+            engine.findBestCandidate(listOf(scoreWinner, simWinner)))
+    }
+
     // --- Gallery-relative threshold ---
 
     @Test

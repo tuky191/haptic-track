@@ -162,7 +162,8 @@ class ReacquisitionEngine(
         const val TENTATIVE_MIN_FRAMES = 3
         /** IoU threshold to consider a detection "the same" across consecutive frames. */
         const val TENTATIVE_IOU_THRESHOLD = 0.3f
-        /** Lowe's ratio test: reject when secondBestSim / bestSim exceeds this (SIFT-style). */
+        /** Lowe's ratio test: reject when rivalSim / winnerSim exceeds this (SIFT-style).
+         *  Both sims are on the same identity signal — see the test in [findBestCandidate]. */
         const val RATIO_TEST_THRESHOLD = 0.85f
 
         // --- Gallery accumulator floor (#110) ---
@@ -968,20 +969,43 @@ class ReacquisitionEngine(
         val best = sortedScored[0]
 
         // --- Lowe's ratio test (SIFT-style) ---
-        // Compares embedding similarity (not final score) intentionally: the ratio test
+        // Compares identity similarity (not final score) intentionally: the ratio test
         // asks "can the embedder tell these apart?" not "do other signals differ?"
         // Two candidates with similar embedding but different color/position are still
         // ambiguous from an identity standpoint — other signals are noisy tiebreakers.
-        // Uses the SAME embedding signal that drove the gate (OSNet for person-person,
-        // MobileNetV3 elsewhere). Otherwise ambiguity-by-MobileNetV3 could falsely
-        // reject pairs that OSNet clearly distinguishes (#67 review).
-        if (sortedScored.size >= 2 && hasEmbeddings) {
-            val bestSim = effectiveAppearanceSim(best.first)
-            val secondSim = effectiveAppearanceSim(sortedScored[1].first)
-            if (bestSim > 0f && secondSim > 0f) {
-                val ratio = secondSim / bestSim
+        //
+        // #206: the comparison must be like with like. The score winner is compared
+        // with EVERY other survivor (not just the score runner-up — the closest
+        // identity rival can rank third on score), signal by signal, using only
+        // signals both of them have (see [sharedIdentitySims]). The old code took
+        // one similarity per candidate (OSNet if it had one, MNV3 otherwise), so
+        // it could divide an MNV3 cosine by an OSNet cosine, and it never looked
+        // at face, so two people the face embedder separates cleanly were still
+        // "ambiguous" whenever their body sims were within 15% — the normal case
+        // on device.
+        //
+        // A rival is a near-tie when, on every signal the pair shares, its
+        // similarity is within RATIO_TEST_THRESHOLD of the winner's. That
+        // includes the rival having the HIGHER similarity: then the identity
+        // signal contradicts the score order and we wait rather than commit to
+        // the lower-similarity candidate. One signal that separates the pair in
+        // the winner's favour is enough to clear it.
+        if (sortedScored.size >= 2) {
+            var worst: Triple<String, Float, Float>? = null  // signal, winnerSim, rivalSim
+            for (i in 1 until sortedScored.size) {
+                // The signal that separates this rival best (lowest rival/winner).
+                val pair = sharedIdentitySims(best.first, sortedScored[i].first)
+                    .filter { it.second > 0f && it.third > 0f }
+                    .minByOrNull { it.third / it.second } ?: continue
+                val w = worst
+                if (w == null || pair.third / pair.second > w.third / w.second) worst = pair
+            }
+            val w = worst
+            if (w != null) {
+                val (signal, winnerSim, rivalSim) = w
+                val ratio = rivalSim / winnerSim
                 if (ratio > RATIO_TEST_THRESHOLD) {
-                    if (logThis) dualLog(Log.DEBUG, "  RATIO_REJECT: best=${fmtF(bestSim)} second=${fmtF(secondSim)} ratio=${fmtF(ratio)} > ${fmtF(RATIO_TEST_THRESHOLD)} — ambiguous, waiting")
+                    if (logThis) dualLog(Log.DEBUG, "  RATIO_REJECT: best=${fmtF(winnerSim)} second=${fmtF(rivalSim)} ratio=${fmtF(ratio)} > ${fmtF(RATIO_TEST_THRESHOLD)} signal=$signal — ambiguous, waiting")
                     return null
                 }
             }
@@ -1436,6 +1460,44 @@ class ReacquisitionEngine(
                 bestGallerySimilarity(candidate.embedding!!).coerceIn(0f, 1f)
             else -> 0f
         }
+    }
+
+    /**
+     * Similarities to the lock for [a] and [b] on each identity signal that BOTH
+     * candidates have, as (signal name, sim of a, sim of b). Person-identity
+     * signals first: face and OSNet re-ID, whichever the pair shares. MobileNetV3
+     * is returned only when they share neither — it is blind to person-instance
+     * identity, so it must not clear a pair that face/OSNet call a tie.
+     * Used by the ratio test so it never compares across signals (#206).
+     */
+    private fun sharedIdentitySims(a: TrackedObject, b: TrackedObject): List<Triple<String, Float, Float>> {
+        val out = ArrayList<Triple<String, Float, Float>>(2)
+        val lockFace = lockedFaceEmbedding
+        val aFace = a.faceEmbedding
+        val bFace = b.faceEmbedding
+        if (lockFace != null && aFace != null && bFace != null) {
+            out.add(Triple("face",
+                cosineSimilarity(lockFace, aFace).coerceIn(0f, 1f),
+                cosineSimilarity(lockFace, bFace).coerceIn(0f, 1f)))
+        }
+        val lockReId = lockedReIdEmbedding
+        val aReId = a.reIdEmbedding
+        val bReId = b.reIdEmbedding
+        if (lockedIsPerson && a.label == "person" && b.label == "person" &&
+            lockReId != null && aReId != null && bReId != null) {
+            out.add(Triple("reId",
+                cosineSimilarity(lockReId, aReId).coerceIn(0f, 1f),
+                cosineSimilarity(lockReId, bReId).coerceIn(0f, 1f)))
+        }
+        if (out.isNotEmpty()) return out
+        val aEmb = a.embedding
+        val bEmb = b.embedding
+        if (hasEmbeddings && aEmb != null && bEmb != null) {
+            out.add(Triple("mnv3",
+                bestGallerySimilarity(aEmb).coerceIn(0f, 1f),
+                bestGallerySimilarity(bEmb).coerceIn(0f, 1f)))
+        }
+        return out
     }
 
     /** Log to both logcat and session file. */
