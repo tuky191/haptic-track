@@ -156,6 +156,10 @@ class ReacquisitionEngine(
          * | classifier not trained, sim >= 0.55| YES               | Fallback to geometric level  |
          * | classifier trained, P < 0.8        | NO                | Uncertain — require 3 frames |
          * | sim < 0.55                         | NO                | Weak match — require 3 frames|
+         *
+         * `sim` is the similarity the cascade gated the candidate on: OSNet for a
+         * person candidate with OSNet on both sides, MobileNetV3 otherwise. The
+         * classifier rows apply to the MobileNetV3 path only (#205).
          */
 
         /** Consecutive frames the same detection must win before committing (DeepSORT-style). */
@@ -812,11 +816,20 @@ class ReacquisitionEngine(
             return null
         }
 
+        // MobileNetV3 gallery similarity — for the log lines below.
         val sim = if (hasEmbeddings && candidate.embedding != null) {
             bestGallerySimilarity(candidate.embedding!!)
         } else 0f
+        // #205: the bypass must be decided on the signal the cascade gated and
+        // ranked this candidate on. For a person candidate with OSNet on both
+        // sides that is OSNet — the same value [scoreCandidate] hands to
+        // [overridePasses]. Passing the MNV3 similarity here let a person skip
+        // confirmation on "same kind of clothing, same background" (logged:
+        // sim=0.767 reId=0.659, inside the different-person OSNet band).
+        val onReIdPath = isOnReIdPath(candidate)
+        val overrideSim = effectiveAppearanceSim(candidate)
         val strongMatch = overridePasses(
-            candidate, sim,
+            candidate, overrideSim,
             zThresh = Z_TENTATIVE_BYPASS_THRESHOLD,
             rawThresh = APPEARANCE_OVERRIDE_THRESHOLD,
         )
@@ -830,16 +843,24 @@ class ReacquisitionEngine(
         //   - Classifier trained + confident (P ≥ 0.8): bypass — learned boundary says yes
         //   - Classifier trained + uncertain (P < 0.8): require tentative
         //   - Classifier NOT trained: bypass if z ≥ 1.0 OR raw fallback sim ≥ 0.55
-        val clsP = if (classifierTrained && candidate.embedding != null)
-            _classifier.predict(candidate.embedding!!) else -1f
-        val geometricOverrideForTentative = overridePasses(
-            candidate, sim,
-            zThresh = Z_GEOMETRIC_OVERRIDE_THRESHOLD,
-            rawThresh = GEOMETRIC_OVERRIDE_THRESHOLD,
-        )
-        val skipTentative = strongMatch ||
-            (clsP >= 0.8f) ||
-            (clsP < 0f && hasEmbeddings && geometricOverrideForTentative)
+        //
+        // The classifier rows apply to the MNV3 path only (#205). The classifier
+        // is trained on MNV3 embeddings, which don't carry person-instance
+        // identity, so on the OSNet path only a strong OSNet match bypasses.
+        val skipTentative = if (onReIdPath) {
+            strongMatch
+        } else {
+            val clsP = if (classifierTrained && candidate.embedding != null)
+                _classifier.predict(candidate.embedding!!) else -1f
+            val geometricOverrideForTentative = overridePasses(
+                candidate, overrideSim,
+                zThresh = Z_GEOMETRIC_OVERRIDE_THRESHOLD,
+                rawThresh = GEOMETRIC_OVERRIDE_THRESHOLD,
+            )
+            strongMatch ||
+                (clsP >= 0.8f) ||
+                (clsP < 0f && hasEmbeddings && geometricOverrideForTentative)
+        }
         if (!skipTentative) {
             val prevBox = tentativeBox
             val candBox = candidate.boundingBox
@@ -1444,16 +1465,22 @@ class ReacquisitionEngine(
         return ImpostorStats(mean, std, sims.size)
     }
 
+    /** True when [candidate] is gated and ranked on OSNet: a person lock and a
+     *  person candidate with OSNet embeddings on both sides. Same condition as
+     *  `hasReId` in [scoreCandidate]. */
+    private fun isOnReIdPath(candidate: TrackedObject): Boolean =
+        lockedIsPerson && candidate.label == "person" &&
+            lockedReIdEmbedding != null && candidate.reIdEmbedding != null
+
     /**
-     * Effective appearance similarity used by the gate, scoring, and ratio test.
-     * Matches the OSNet-vs-MobileNetV3 split in [scoreCandidate]: person-person
-     * comparisons (both sides have OSNet) use OSNet cosine; everything else
-     * uses MobileNetV3 against the gallery.
+     * Effective appearance similarity for the override decisions in [processFrame]
+     * — the raw value handed to [overridePasses]. Matches the OSNet-vs-MobileNetV3
+     * split in [scoreCandidate] (`appearanceScore`): person-person comparisons
+     * (both sides have OSNet) use OSNet cosine; everything else uses MobileNetV3
+     * against the gallery.
      */
     private fun effectiveAppearanceSim(candidate: TrackedObject): Float {
-        val candidateIsPerson = candidate.label == "person"
-        val hasReId = lockedIsPerson && candidateIsPerson &&
-            lockedReIdEmbedding != null && candidate.reIdEmbedding != null
+        val hasReId = isOnReIdPath(candidate)
         return when {
             hasReId -> cosineSimilarity(lockedReIdEmbedding!!, candidate.reIdEmbedding!!).coerceIn(0f, 1f)
             hasEmbeddings && candidate.embedding != null ->

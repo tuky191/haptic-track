@@ -1583,6 +1583,64 @@ class ReacquisitionEngineTest {
         assertNull("Uncertain classifier should NOT bypass tentative (single frame)", result)
     }
 
+    // --- Tentative bypass on the person path uses OSNet, not MobileNetV3 (#205) ---
+
+    private fun simVec4(sim: Float) = floatArrayOf(sim, kotlin.math.sqrt(1f - sim * sim), 0f, 0f)
+
+    @Test
+    fun `person tentative bypass is not granted by MobileNetV3 similarity (#205)`() {
+        // Same clothing type, same background: MNV3 says 0.90, OSNet says 0.60
+        // (inside the different-person band). No OSNet cohort → raw fallback.
+        val ref = floatArrayOf(1f, 0f, 0f, 0f)
+        engine.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "person", listOf(ref), reIdEmbedding = ref)
+        engine.processFrame(emptyList())
+
+        val detections = listOf(
+            obj(id = 55, left = 0.42f, top = 0.42f, right = 0.62f, bottom = 0.62f,
+                label = "person", embedding = simVec4(0.90f), reIdEmbedding = simVec4(0.60f))
+        )
+        assertNull("OSNet 0.60 < 0.7 must go through tentative confirmation, whatever MNV3 says",
+            engine.processFrame(detections))
+        assertNull(engine.processFrame(detections))
+        val third = engine.processFrame(detections)
+        assertNotNull("Still reacquired once confirmed over ${ReacquisitionEngine.TENTATIVE_MIN_FRAMES} frames", third)
+        assertEquals(55, third!!.id)
+    }
+
+    @Test
+    fun `person tentative bypass is granted by strong OSNet similarity (#205)`() {
+        // The reverse: OSNet 0.85 (strong same-person), MNV3 only 0.50.
+        val ref = floatArrayOf(1f, 0f, 0f, 0f)
+        engine.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "person", listOf(ref), reIdEmbedding = ref)
+        engine.processFrame(emptyList())
+
+        val detections = listOf(
+            obj(id = 55, left = 0.42f, top = 0.42f, right = 0.62f, bottom = 0.62f,
+                label = "person", embedding = simVec4(0.50f), reIdEmbedding = simVec4(0.85f))
+        )
+        val result = engine.processFrame(detections)
+        assertNotNull("OSNet 0.85 >= 0.7 bypasses tentative on the person path", result)
+        assertEquals(55, result!!.id)
+    }
+
+    @Test
+    fun `person tentative bypass is not granted by the MobileNetV3 classifier (#205)`() {
+        val embs = (1..5).map { floatArrayOf(0.9f + it * 0.01f, 0.1f, 0f, 0f) }
+        val reId = floatArrayOf(1f, 0f, 0f, 0f)
+        engine.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "person", embs, reIdEmbedding = reId)
+        repeat(5) { i -> engine.addSceneNegative(floatArrayOf(0.1f, 0.9f + i * 0.01f, 0f, 0f)) }
+        engine.processFrame(emptyList())
+
+        val goodMnv3 = floatArrayOf(0.92f, 0.12f, 0f, 0f)
+        assertTrue("Test setup: classifier confident", engine.classifierScore(goodMnv3) >= 0.8f)
+        val detections = listOf(
+            obj(id = 55, left = 0.42f, top = 0.42f, right = 0.62f, bottom = 0.62f,
+                label = "person", embedding = goodMnv3, reIdEmbedding = simVec4(0.60f))
+        )
+        assertNull("A confident MNV3 classifier must not bypass tentative for a person with OSNet 0.60",
+            engine.processFrame(detections))
+    }
+
     // --- Lowe's ratio test (SIFT-style) ---
 
     @Test
