@@ -1,5 +1,6 @@
 package com.haptictrack.tracking
 
+import android.graphics.PointF
 import android.graphics.RectF
 import org.junit.Assert.*
 import org.junit.Test
@@ -91,38 +92,34 @@ class RotationRemapTest {
         assertBoxEquals(orig, back)
     }
 
-    // --- VT/detector coordinate consistency ---
-    // The visual tracker returns coords in rotated-image space.
-    // The detector returns coords that are unmapped back to screen space.
-    // For cross-checking (IoU), both must be in the same space.
-    // These tests simulate: an object at a known screen position, rotated for
-    // detection, then unmapped — and verify the VT raw coords, when also
-    // unmapped, produce the same screen box.
+    // --- Detector input rotation vs box unmapping ---
 
     @Test
-    fun `VT box unmapped at 90 degrees matches detector box in screen space`() {
-        // Both VT and detector see the same object in rotated-image space.
-        // Both unmap with the same rotation → identical screen coords.
-        val rawBox = RectF(0.2f, 0.3f, 0.5f, 0.7f) // coords in rotated image
-        val vtScreen = unmapRotation(rawBox.left, rawBox.top, rawBox.right, rawBox.bottom, 90)
-        val detScreen = unmapRotation(rawBox.left, rawBox.top, rawBox.right, rawBox.bottom, 90)
-        assertBoxEquals(vtScreen, detScreen)
-    }
+    fun `detector box round-trips at 0 degrees`() = assertDetectorRoundTrip(0)
 
     @Test
-    fun `VT box unmapped at 270 degrees matches detector box in screen space`() {
-        val rawBox = RectF(0.2f, 0.3f, 0.5f, 0.7f)
-        val vtScreen = unmapRotation(rawBox.left, rawBox.top, rawBox.right, rawBox.bottom, 270)
-        val detScreen = unmapRotation(rawBox.left, rawBox.top, rawBox.right, rawBox.bottom, 270)
-        assertBoxEquals(vtScreen, detScreen)
-    }
+    fun `detector box round-trips at 90 degrees`() = assertDetectorRoundTrip(90)
 
     @Test
-    fun `VT box unmapped at 180 degrees matches detector box in screen space`() {
-        val rawBox = RectF(0.2f, 0.3f, 0.5f, 0.7f)
-        val vtScreen = unmapRotation(rawBox.left, rawBox.top, rawBox.right, rawBox.bottom, 180)
-        val detScreen = unmapRotation(rawBox.left, rawBox.top, rawBox.right, rawBox.bottom, 180)
-        assertBoxEquals(vtScreen, detScreen)
+    fun `detector box round-trips at 180 degrees`() = assertDetectorRoundTrip(180)
+
+    @Test
+    fun `detector box round-trips at 270 degrees`() = assertDetectorRoundTrip(270)
+
+    @Test
+    fun `world-up edge of the frame is at the top of the detector input`() {
+        // OrientationEventListener: 90 = device's left side at the top, 270 = right side.
+        val worldUpEdge = mapOf(
+            0 to PointF(0.5f, 0f),
+            90 to PointF(0f, 0.5f),
+            180 to PointF(0.5f, 1f),
+            270 to PointF(1f, 0.5f),
+        )
+        for ((rot, edge) in worldUpEdge) {
+            val inDetector = toDetectorInput(RectF(edge.x, edge.y, edge.x, edge.y), rot)
+            assertEquals("x at $rot", 0.5f, inDetector.left, 0.001f)
+            assertEquals("y at $rot", 0f, inDetector.top, 0.001f)
+        }
     }
 
     @Test
@@ -135,20 +132,6 @@ class RotationRemapTest {
         val vtNoUnmap = rawBox
         val iou = FrameToFrameTracker.computeIou(detScreen, vtNoUnmap)
         assertTrue("Without unmapping, IoU should be low (was $iou)", iou < 0.5f)
-    }
-
-    @Test
-    fun `VT and detector boxes have high IoU after unmapping at all rotations`() {
-        // Simulate: same object detected by both VT and detector in rotated space
-        // After unmapping, they should have IoU = 1.0
-        val rawBox = RectF(0.2f, 0.3f, 0.6f, 0.7f)
-
-        for (rotation in listOf(0, 90, 180, 270)) {
-            val vtScreen = unmapRotation(rawBox.left, rawBox.top, rawBox.right, rawBox.bottom, rotation)
-            val detScreen = unmapRotation(rawBox.left, rawBox.top, rawBox.right, rawBox.bottom, rotation)
-            val iou = FrameToFrameTracker.computeIou(vtScreen, detScreen)
-            assertEquals("IoU should be 1.0 at rotation=$rotation", 1.0f, iou, 0.001f)
-        }
     }
 
     // --- mapToRotated / unmapPoint round-trip ---
@@ -176,7 +159,25 @@ class RotationRemapTest {
         }
     }
 
-    // --- Helper ---
+    // --- Helpers ---
+
+    /** Where a normalized display-space box lands in the normalized detector input. */
+    private fun toDetectorInput(box: RectF, rot: Int): RectF {
+        val w = 480
+        val h = 640
+        val px = RectF(box.left * w, box.top * h, box.right * w, box.bottom * h)
+        uprightMatrix(w, h, rot).mapRect(px)
+        val outW = if (rot == 90 || rot == 270) h else w
+        val outH = if (rot == 90 || rot == 270) w else h
+        return RectF(px.left / outW, px.top / outH, px.right / outW, px.bottom / outH)
+    }
+
+    private fun assertDetectorRoundTrip(rot: Int) {
+        val display = RectF(0.10f, 0.20f, 0.30f, 0.50f)
+        val seen = toDetectorInput(display, rot)
+        val back = unmapRotation(seen.left, seen.top, seen.right, seen.bottom, rot)
+        assertBoxEquals(display, back, "rot=$rot detector saw $seen, unmapped to $back:")
+    }
 
     private fun assertBoxEquals(expected: RectF, actual: RectF, message: String, tolerance: Float = 0.001f) {
         assertEquals("$message left", expected.left, actual.left, tolerance)
