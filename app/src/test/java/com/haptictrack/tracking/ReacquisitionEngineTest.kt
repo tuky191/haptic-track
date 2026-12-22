@@ -225,22 +225,92 @@ class ReacquisitionEngineTest {
     }
 
     @Test
-    fun `reacquires distant same-label object after many lost frames`() {
-        // This is THE key scenario: camera panned away and back
+    fun `reacquires distant object after many lost frames when the embedding matches`() {
+        // This is THE key scenario: camera panned away and back. Position no
+        // longer says anything, so identity has to come from the embedding.
         val box = RectF(0.4f, 0.4f, 0.6f, 0.6f) // center of frame
-        engine.lock(42, box, "Food")
+        val emb = floatArrayOf(1f, 0f, 0f, 0f)
+        engine.lock(42, box, "Food", emb)
 
         // Lose for enough frames that position decays
         repeat(engine.positionDecayFrames) { engine.processFrame(emptyList()) }
 
-        // Object reappears at totally different position but same label + similar size
+        // Object reappears at totally different position, similar size, same appearance
         val detections = listOf(
-            obj(id = 192, left = 0.1f, top = 0.7f, right = 0.3f, bottom = 0.9f, label = "Food")
+            obj(id = 192, left = 0.1f, top = 0.7f, right = 0.3f, bottom = 0.9f, label = "Food",
+                embedding = floatArrayOf(0.95f, 0.1f, 0.05f, 0f))
         )
 
         val result = processFramesUntilReacquire(detections)
-        assertNotNull("Should reacquire distant same-label object after position decay", result)
+        assertNotNull("Should reacquire distant object after position decay on embedding match", result)
         assertEquals(192, result!!.id)
+    }
+
+    // --- No identity signal: continuity evidence expires (#202) ---
+
+    @Test
+    fun `does not reacquire distant object after position decay without any identity signal (#202)`() {
+        // Empty gallery (lock before the first frame, or augmentation returned
+        // nothing). Until #202 this test asserted the opposite: the fallback score
+        // was 0.45 + 0.55 * sizeScore once position had decayed, so ANY
+        // same-category detection anywhere in frame was re-locked.
+        val box = RectF(0.4f, 0.4f, 0.6f, 0.6f)
+        engine.lock(42, box, "Food")
+        repeat(engine.positionDecayFrames) { engine.processFrame(emptyList()) }
+
+        val detections = listOf(
+            obj(id = 192, left = 0.1f, top = 0.7f, right = 0.3f, bottom = 0.9f, label = "Food")
+        )
+        repeat(20) {
+            assertNull("No identity signal and no position evidence — must not re-lock",
+                engine.processFrame(detections))
+        }
+    }
+
+    @Test
+    fun `no-identity fallback score decays to zero with position confidence (#202)`() {
+        val box = RectF(0.4f, 0.4f, 0.6f, 0.6f)
+        engine.lock(42, box, "cup")
+        // Same place, same size: the best possible continuity candidate.
+        val candidate = obj(id = 55, left = 0.4f, top = 0.4f, right = 0.6f, bottom = 0.6f, label = "cup")
+
+        engine.processFrame(emptyList())
+        val early = engine.scoreCandidate(candidate, engine.lastKnownBox!!)!!
+        assertTrue("Right after the loss a same-place same-size candidate passes: $early",
+            early >= engine.minScoreThreshold)
+
+        repeat(engine.positionDecayFrames / 2) { engine.processFrame(emptyList()) }
+        val mid = engine.scoreCandidate(candidate, engine.lastKnownBox!!)!!
+        assertTrue("Score must fall as position confidence decays: early=$early mid=$mid", mid < early)
+
+        repeat(engine.positionDecayFrames) { engine.processFrame(emptyList()) }
+        val late = engine.scoreCandidate(candidate, engine.lastKnownBox!!)!!
+        assertEquals("No continuity evidence left once position confidence is 0", 0f, late, 1e-6f)
+    }
+
+    @Test
+    fun `person lock with OSNet but empty gallery is decided by OSNet after position decay (#202)`() {
+        // The #107 shape: augmentation returned no MNV3 gallery, OSNet reference exists.
+        val reId = floatArrayOf(1f, 0f, 0f, 0f)
+        fun simVec(sim: Float) = floatArrayOf(sim, kotlin.math.sqrt(1f - sim * sim), 0f, 0f)
+        engine.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "person", emptyList(), reIdEmbedding = reId)
+        repeat(engine.positionDecayFrames) { engine.processFrame(emptyList()) }
+
+        // A stranger whose OSNet embedding was not computed: nothing to go on.
+        val noReId = listOf(obj(id = 77, left = 0.1f, top = 0.7f, right = 0.3f, bottom = 0.9f, label = "person"))
+        repeat(5) { assertNull(engine.processFrame(noReId)) }
+
+        // A stranger with OSNet below the floor: rejected on identity.
+        val stranger = listOf(obj(id = 78, left = 0.1f, top = 0.7f, right = 0.3f, bottom = 0.9f,
+            label = "person", reIdEmbedding = simVec(0.30f)))
+        repeat(5) { assertNull(engine.processFrame(stranger)) }
+
+        // The subject: strong OSNet match, anywhere in frame.
+        val subject = listOf(obj(id = 79, left = 0.1f, top = 0.7f, right = 0.3f, bottom = 0.9f,
+            label = "person", reIdEmbedding = simVec(0.85f)))
+        val result = processFramesUntilReacquire(subject)
+        assertNotNull("OSNet match re-locks without an MNV3 gallery", result)
+        assertEquals(79, result!!.id)
     }
 
     @Test
@@ -1583,6 +1653,64 @@ class ReacquisitionEngineTest {
         assertNull("Uncertain classifier should NOT bypass tentative (single frame)", result)
     }
 
+    // --- Tentative bypass on the person path uses OSNet, not MobileNetV3 (#205) ---
+
+    private fun simVec4(sim: Float) = floatArrayOf(sim, kotlin.math.sqrt(1f - sim * sim), 0f, 0f)
+
+    @Test
+    fun `person tentative bypass is not granted by MobileNetV3 similarity (#205)`() {
+        // Same clothing type, same background: MNV3 says 0.90, OSNet says 0.60
+        // (inside the different-person band). No OSNet cohort → raw fallback.
+        val ref = floatArrayOf(1f, 0f, 0f, 0f)
+        engine.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "person", listOf(ref), reIdEmbedding = ref)
+        engine.processFrame(emptyList())
+
+        val detections = listOf(
+            obj(id = 55, left = 0.42f, top = 0.42f, right = 0.62f, bottom = 0.62f,
+                label = "person", embedding = simVec4(0.90f), reIdEmbedding = simVec4(0.60f))
+        )
+        assertNull("OSNet 0.60 < 0.7 must go through tentative confirmation, whatever MNV3 says",
+            engine.processFrame(detections))
+        assertNull(engine.processFrame(detections))
+        val third = engine.processFrame(detections)
+        assertNotNull("Still reacquired once confirmed over ${ReacquisitionEngine.TENTATIVE_MIN_FRAMES} frames", third)
+        assertEquals(55, third!!.id)
+    }
+
+    @Test
+    fun `person tentative bypass is granted by strong OSNet similarity (#205)`() {
+        // The reverse: OSNet 0.85 (strong same-person), MNV3 only 0.50.
+        val ref = floatArrayOf(1f, 0f, 0f, 0f)
+        engine.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "person", listOf(ref), reIdEmbedding = ref)
+        engine.processFrame(emptyList())
+
+        val detections = listOf(
+            obj(id = 55, left = 0.42f, top = 0.42f, right = 0.62f, bottom = 0.62f,
+                label = "person", embedding = simVec4(0.50f), reIdEmbedding = simVec4(0.85f))
+        )
+        val result = engine.processFrame(detections)
+        assertNotNull("OSNet 0.85 >= 0.7 bypasses tentative on the person path", result)
+        assertEquals(55, result!!.id)
+    }
+
+    @Test
+    fun `person tentative bypass is not granted by the MobileNetV3 classifier (#205)`() {
+        val embs = (1..5).map { floatArrayOf(0.9f + it * 0.01f, 0.1f, 0f, 0f) }
+        val reId = floatArrayOf(1f, 0f, 0f, 0f)
+        engine.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "person", embs, reIdEmbedding = reId)
+        repeat(5) { i -> engine.addSceneNegative(floatArrayOf(0.1f, 0.9f + i * 0.01f, 0f, 0f)) }
+        engine.processFrame(emptyList())
+
+        val goodMnv3 = floatArrayOf(0.92f, 0.12f, 0f, 0f)
+        assertTrue("Test setup: classifier confident", engine.classifierScore(goodMnv3) >= 0.8f)
+        val detections = listOf(
+            obj(id = 55, left = 0.42f, top = 0.42f, right = 0.62f, bottom = 0.62f,
+                label = "person", embedding = goodMnv3, reIdEmbedding = simVec4(0.60f))
+        )
+        assertNull("A confident MNV3 classifier must not bypass tentative for a person with OSNet 0.60",
+            engine.processFrame(detections))
+    }
+
     // --- Lowe's ratio test (SIFT-style) ---
 
     @Test
@@ -1622,6 +1750,143 @@ class ReacquisitionEngineTest {
         val result = engine.findBestCandidate(listOf(good, poor))
         assertNotNull("Clear winner should pass ratio test", result)
         assertEquals(55, result!!.id)
+    }
+
+    @Test
+    fun `ratio test uses face when both candidates have one (#206)`() {
+        // Two people with near-identical body re-ID (0.70 vs 0.68 — normal on
+        // device) but faces that separate them cleanly (0.75 vs 0.45).
+        val ref = floatArrayOf(1f, 0f, 0f, 0f)
+        engine.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "person", listOf(ref),
+            reIdEmbedding = ref, faceEmbedding = ref)
+        repeat(2) { engine.processFrame(emptyList()) }
+
+        fun simVec(sim: Float) = floatArrayOf(sim, kotlin.math.sqrt(1f - sim * sim), 0f, 0f)
+        val subject = obj(id = 55, left = 0.42f, top = 0.42f, right = 0.62f, bottom = 0.62f,
+            label = "person", embedding = simVec(0.9f),
+            reIdEmbedding = simVec(0.70f), faceEmbedding = simVec(0.75f))
+        val other = obj(id = 66, left = 0.38f, top = 0.38f, right = 0.58f, bottom = 0.58f,
+            label = "person", embedding = simVec(0.9f),
+            reIdEmbedding = simVec(0.68f), faceEmbedding = simVec(0.45f))
+
+        // Old code compared OSNet only: 0.68 / 0.70 = 0.97 > 0.85 → rejected.
+        val result = engine.findBestCandidate(listOf(subject, other))
+        assertNotNull("Face separates the two (0.45 / 0.75 = 0.6) — not ambiguous", result)
+        assertEquals(55, result!!.id)
+    }
+
+    @Test
+    fun `ratio test rejects when face and body are both near-ties (#206)`() {
+        val ref = floatArrayOf(1f, 0f, 0f, 0f)
+        engine.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "person", listOf(ref),
+            reIdEmbedding = ref, faceEmbedding = ref)
+        repeat(2) { engine.processFrame(emptyList()) }
+
+        fun simVec(sim: Float) = floatArrayOf(sim, kotlin.math.sqrt(1f - sim * sim), 0f, 0f)
+        val a = obj(id = 55, left = 0.42f, top = 0.42f, right = 0.62f, bottom = 0.62f,
+            label = "person", embedding = simVec(0.9f),
+            reIdEmbedding = simVec(0.80f), faceEmbedding = simVec(0.62f))
+        val b = obj(id = 66, left = 0.38f, top = 0.38f, right = 0.58f, bottom = 0.58f,
+            label = "person", embedding = simVec(0.5f),
+            reIdEmbedding = simVec(0.78f), faceEmbedding = simVec(0.58f))
+
+        // MNV3 differs a lot (0.9 vs 0.5) but is not a person-identity signal and
+        // must not clear a pair that face and OSNet both call a tie.
+        assertNull("Face 0.58/0.62 and body 0.78/0.80 are both near-ties — ambiguous",
+            engine.findBestCandidate(listOf(a, b)))
+    }
+
+    @Test
+    fun `ratio test accepts when body separates a face near-tie (#206)`() {
+        val ref = floatArrayOf(1f, 0f, 0f, 0f)
+        engine.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "person", listOf(ref),
+            reIdEmbedding = ref, faceEmbedding = ref)
+        repeat(2) { engine.processFrame(emptyList()) }
+
+        fun simVec(sim: Float) = floatArrayOf(sim, kotlin.math.sqrt(1f - sim * sim), 0f, 0f)
+        val a = obj(id = 55, left = 0.42f, top = 0.42f, right = 0.62f, bottom = 0.62f,
+            label = "person", embedding = simVec(0.9f),
+            reIdEmbedding = simVec(0.80f), faceEmbedding = simVec(0.62f))
+        val b = obj(id = 66, left = 0.38f, top = 0.38f, right = 0.58f, bottom = 0.58f,
+            label = "person", embedding = simVec(0.9f),
+            reIdEmbedding = simVec(0.50f), faceEmbedding = simVec(0.58f))
+
+        val result = engine.findBestCandidate(listOf(a, b))
+        assertNotNull("Body 0.50 / 0.80 separates them in the winner's favour", result)
+        assertEquals(55, result!!.id)
+    }
+
+    @Test
+    fun `ratio test does not compare OSNet against MobileNetV3 (#206)`() {
+        // Winner has OSNet (0.72) and a strong MNV3 match (0.90). The rival has no
+        // OSNet embedding, only MNV3 at 0.70.
+        val ref = floatArrayOf(1f, 0f, 0f, 0f)
+        engine.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "person", listOf(ref), reIdEmbedding = ref)
+        repeat(2) { engine.processFrame(emptyList()) }
+
+        fun simVec(sim: Float) = floatArrayOf(sim, kotlin.math.sqrt(1f - sim * sim), 0f, 0f)
+        val withReId = obj(id = 55, left = 0.42f, top = 0.42f, right = 0.62f, bottom = 0.62f,
+            label = "person", embedding = simVec(0.9f), reIdEmbedding = simVec(0.72f))
+        val mnv3Only = obj(id = 66, left = 0.38f, top = 0.38f, right = 0.58f, bottom = 0.58f,
+            label = "person", embedding = simVec(0.70f))
+
+        // Old code: OSNet 0.72 (winner) vs MNV3 0.70 (rival) = 0.97 → rejected, a
+        // ratio of two unrelated scales. Like with like is MNV3: 0.70 / 0.90 = 0.78.
+        val result = engine.findBestCandidate(listOf(withReId, mnv3Only))
+        assertNotNull("MNV3 0.70 vs 0.90 is not a near-tie", result)
+        assertEquals(55, result!!.id)
+    }
+
+    @Test
+    fun `ratio test checks the closest identity rival even when it ranks third on score (#206)`() {
+        val ref = floatArrayOf(1f, 0f, 0f, 0f)
+        val hist = FloatArray(8) { if (it == 0) 1f else 0f }
+        val otherHist = FloatArray(8) { if (it == 7) 1f else 0f }
+        engine.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "chair", listOf(ref), colorHist = hist)
+        repeat(2) { engine.processFrame(emptyList()) }
+
+        fun simVec(sim: Float) = floatArrayOf(sim, kotlin.math.sqrt(1f - sim * sim), 0f, 0f)
+        val winner = obj(id = 55, left = 0.41f, top = 0.41f, right = 0.61f, bottom = 0.61f,
+            label = "chair", embedding = simVec(0.90f), colorHistogram = hist)
+        // Second on score (right next to the last position) but clearly a different object.
+        val nearby = obj(id = 66, left = 0.42f, top = 0.42f, right = 0.62f, bottom = 0.62f,
+            label = "couch", embedding = simVec(0.55f), colorHistogram = hist)
+        // Third on score (far away, different size) but an identity near-tie with the winner.
+        val twin = obj(id = 77, left = 0.05f, top = 0.05f, right = 0.15f, bottom = 0.15f,
+            label = "chair", embedding = simVec(0.88f), colorHistogram = otherHist)
+
+        val scores = listOf(winner, nearby, twin).map { engine.scoreCandidate(it, engine.lastKnownBox!!)!! }
+        assertTrue("Test setup: expected score order winner > nearby > twin, got $scores",
+            scores[0] > scores[1] && scores[1] > scores[2])
+
+        // Old code only looked at the score runner-up: 0.55 / 0.90 → accepted.
+        assertNull("Twin at 0.88 vs 0.90 is an identity near-tie",
+            engine.findBestCandidate(listOf(winner, nearby, twin)))
+    }
+
+    @Test
+    fun `ratio test rejects when a rival has the higher similarity in the same signal (#206)`() {
+        // The score winner sits at the last known position with matching color; the
+        // rival is far away but has the clearly higher embedding similarity. The
+        // identity signal contradicts the score order → wait, don't commit.
+        val ref = floatArrayOf(1f, 0f, 0f, 0f)
+        val hist = FloatArray(8) { if (it == 0) 1f else 0f }
+        val otherHist = FloatArray(8) { if (it == 7) 1f else 0f }
+        engine.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "chair", listOf(ref), colorHist = hist)
+        repeat(2) { engine.processFrame(emptyList()) }
+
+        fun simVec(sim: Float) = floatArrayOf(sim, kotlin.math.sqrt(1f - sim * sim), 0f, 0f)
+        val scoreWinner = obj(id = 55, left = 0.4f, top = 0.4f, right = 0.6f, bottom = 0.6f,
+            label = "couch", embedding = simVec(0.55f), colorHistogram = hist)
+        val simWinner = obj(id = 66, left = 0.05f, top = 0.05f, right = 0.15f, bottom = 0.15f,
+            label = "chair", embedding = simVec(0.80f), colorHistogram = otherHist)
+
+        val s1 = engine.scoreCandidate(scoreWinner, engine.lastKnownBox!!)!!
+        val s2 = engine.scoreCandidate(simWinner, engine.lastKnownBox!!)!!
+        assertTrue("Test setup: lower-sim candidate should win on score ($s1 vs $s2)", s1 > s2)
+
+        assertNull("Rival's MNV3 sim 0.80 beats the score winner's 0.55 — contested",
+            engine.findBestCandidate(listOf(scoreWinner, simWinner)))
     }
 
     // --- Gallery-relative threshold ---
@@ -1699,6 +1964,85 @@ class ReacquisitionEngineTest {
         engine.lock(43, RectF(0.3f, 0.3f, 0.5f, 0.5f), "bowl",
             floatArrayOf(0f, 0f, 1f, 0f))
         assertFalse("Classifier should be cleared after new lock", engine.classifierTrained)
+    }
+
+    // --- Classifier retrain trigger + calibration (#183) ---
+
+    @Test
+    fun `classifier retrains on new gallery entries after frozen cold start (#183)`() {
+        // Production shape: 5 lock-time positives, 100 frozen negatives.
+        val gallery = (0..4).map { floatArrayOf(1f, 0f, it * 0.01f, 0f) }
+        val frozen = (0..99).map { i -> floatArrayOf(0f, 1f, i * 0.001f, 0f) }
+        val e = ReacquisitionEngine(frozenNegativesMobileNet = frozen)
+        e.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "cup", gallery)
+        assertTrue(e.classifierTrained)
+
+        // A new view of the object the lock-time gallery doesn't cover.
+        val newView = floatArrayOf(0f, 0f, 0f, 1f)
+        val before = e.classifierScore(newView)
+        repeat(7) { i -> e.addEmbedding(floatArrayOf(0f, 0f, i * 0.01f, 1f)) }
+        val after = e.classifierScore(newView)
+
+        // Old trigger: (12 + 0) - (5 + 100) < 2 → never retrained, after == before.
+        assertTrue("Accumulated gallery views must reach the classifier: before=$before after=$after",
+            after > before + 0.2f)
+    }
+
+    @Test
+    fun `classifier retrains on live scene negatives after frozen cold start (#183)`() {
+        val gallery = (0..4).map { floatArrayOf(1f, 0f, it * 0.01f, 0f) }
+        val frozen = (0..99).map { i -> floatArrayOf(0f, 1f, i * 0.001f, 0f) }
+        val e = ReacquisitionEngine(frozenNegativesMobileNet = frozen)
+        e.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "cup", gallery)
+
+        // A scene distractor the frozen pool knows nothing about (sim 0.6 to the lock).
+        val distractor = floatArrayOf(0.6f, 0f, 0f, 0.8f)
+        val before = e.classifierScore(distractor)
+        repeat(10) { i -> e.addSceneNegative(floatArrayOf(0.6f, 0f, i * 0.001f, 0.8f)) }
+        val after = e.classifierScore(distractor)
+
+        assertTrue("Live scene negatives must reach the classifier: before=$before after=$after",
+            after < before)
+        // The lock itself must still score as the lock.
+        assertTrue(e.classifierScore(gallery[0]) > after)
+    }
+
+    @Test
+    fun `classifier retrains when capped negative list changes content (#183)`() {
+        // No frozen pool. The negative FIFO is capped at MAX_NEGATIVE_EXAMPLES, so
+        // once full its size is constant while its contents keep changing.
+        val gallery = (0..4).map { floatArrayOf(1f, 0f, it * 0.01f, 0f) }
+        engine.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "cup", gallery)
+        repeat(ReacquisitionEngine.MAX_NEGATIVE_EXAMPLES) { i ->
+            engine.addSceneNegative(floatArrayOf(0f, 1f, i * 0.001f, 0f))
+        }
+        val distractor = floatArrayOf(0.6f, 0f, 0f, 0.8f)
+        val before = engine.classifierScore(distractor)
+
+        // The scene changes: ten new negatives push every old one out.
+        repeat(ReacquisitionEngine.MAX_NEGATIVE_EXAMPLES) { i ->
+            engine.addSceneNegative(floatArrayOf(0.6f, 0f, i * 0.001f, 0.8f))
+        }
+        val after = engine.classifierScore(distractor)
+
+        assertTrue("Distractor now in the negative set must score lower: before=$before after=$after",
+            after < before - 0.2f)
+        assertTrue("Distractor trained as a negative must be below 0.5: $after", after < 0.5f)
+    }
+
+    @Test
+    fun `cold-started classifier is not pinned to the class prior (#183)`() {
+        // 5 positives vs 100 negatives. An unweighted loss lets the bias settle at
+        // the class prior (5/105) so nothing ever scores as "the lock".
+        val gallery = (0..4).map { floatArrayOf(1f, 0f, it * 0.01f, 0f) }
+        val frozen = (0..99).map { i -> floatArrayOf(0f, 1f, i * 0.001f, 0f) }
+        val e = ReacquisitionEngine(frozenNegativesMobileNet = frozen)
+        e.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "cup", gallery)
+
+        val lockLike = e.classifierScore(floatArrayOf(1f, 0f, 0.02f, 0f))
+        val negLike = e.classifierScore(floatArrayOf(0f, 1f, 0.05f, 0f))
+        assertTrue("Lock-like embedding must score above 0.5: $lockLike", lockLike > 0.5f)
+        assertTrue("Frozen-like embedding must score below 0.5: $negLike", negLike < 0.5f)
     }
 
     // --- Frozen-negatives / adaptive floor (#68) ---

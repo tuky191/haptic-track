@@ -297,6 +297,70 @@ class ZNormTest {
         assertNotNull("Raw-cosine fallback admits when sim ≥ 0.55", score)
     }
 
+    // ------------------------------------------- #203: MNV3 z must not open overrides
+
+    /**
+     * Non-person lock whose scene negatives are unrelated objects: cohort mean 0,
+     * σ at the floor, so any candidate with raw sim 0.42 sits at z = 8.4. The
+     * gallery's own two entries are 0.4 apart, which puts the embedding floor at
+     * 0.3 — the candidate passes the floor and reaches the override decision.
+     */
+    private fun chairEngineWithUnrelatedNegatives(): ReacquisitionEngine {
+        val engine = ReacquisitionEngine()
+        engine.lock(1, RectF(0.4f, 0.4f, 0.6f, 0.6f), "chair",
+            listOf(unit(0), mix(0, 1, 0.4f)), null, cocoLabel = "chair")
+        repeat(6) { engine.addSceneNegative(unit(it + 2)) }
+        return engine
+    }
+
+    @Test
+    fun `MNV3 z-score alone does not open the geometric override for a non-person lock`() {
+        val engine = chairEngineWithUnrelatedNegatives()
+        engine.processFrame(emptyList()) // framesLost = 1 → position threshold ≈ 0.29
+
+        val weak = mix(0, 9, 0.42f)
+        assertTrue("Test setup: z should be far above the override threshold",
+            engine.znMnv3Sim(weak)!! > 5f)
+
+        // Far corner: fails the position gate unless the override fires.
+        val far = obj(id = 7, label = "chair", embedding = weak,
+            box = RectF(0.0f, 0.0f, 0.2f, 0.2f))
+        assertNull("Raw sim 0.42 < 0.55 must not bypass the position gate, whatever z says",
+            engine.scoreCandidate(far, engine.lastKnownBox!!))
+
+        // Same embedding near the last position is still a normal candidate.
+        val near = obj(id = 8, label = "chair", embedding = weak,
+            box = RectF(0.42f, 0.42f, 0.62f, 0.62f))
+        assertNotNull(engine.scoreCandidate(near, engine.lastKnownBox!!))
+    }
+
+    @Test
+    fun `MNV3 z-score alone does not bypass tentative confirmation for a non-person lock`() {
+        val engine = chairEngineWithUnrelatedNegatives()
+        engine.processFrame(emptyList())
+
+        val detections = listOf(obj(id = 8, label = "chair", embedding = mix(0, 9, 0.42f),
+            box = RectF(0.42f, 0.42f, 0.62f, 0.62f)))
+        // Old behavior: z = 8.4 ≥ 1.5 → re-locked on this very frame.
+        assertNull("Raw sim 0.42 must wait for tentative confirmation",
+            engine.processFrame(detections))
+        assertNull(engine.processFrame(detections))
+        val third = engine.processFrame(detections)
+        assertNotNull("Confirmed after 3 consistent frames", third)
+        assertEquals(8, third!!.id)
+    }
+
+    @Test
+    fun `strong raw MNV3 match still opens the geometric override for a non-person lock`() {
+        val engine = chairEngineWithUnrelatedNegatives()
+        engine.processFrame(emptyList())
+
+        val far = obj(id = 7, label = "chair", embedding = mix(0, 9, 0.9f),
+            box = RectF(0.0f, 0.0f, 0.2f, 0.2f))
+        assertNotNull("Raw sim 0.9 (z = 18) bypasses the position gate as before",
+            engine.scoreCandidate(far, engine.lastKnownBox!!))
+    }
+
     @Test
     fun `live stats invalidated by addSceneNegative`() {
         val engine = ReacquisitionEngine()

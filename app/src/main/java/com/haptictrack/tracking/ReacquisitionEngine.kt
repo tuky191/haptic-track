@@ -142,6 +142,8 @@ class ReacquisitionEngine(
          * with `gradB / n` normalization the positive class gets undertrained.
          * 100 negatives keeps the imbalance to 20:1, which the existing L2
          * regularization handles. Also bounds train time at lock to ~10ms.
+         * (#183: the 20:1 imbalance still pinned the output at the class prior;
+         * [OnlineClassifier.train] now uses a class-balanced loss.)
          * Reviewer flag #3 on PR #79.
          */
         const val CLASSIFIER_COLD_START_NEGATIVES = 100
@@ -154,13 +156,18 @@ class ReacquisitionEngine(
          * | classifier not trained, sim >= 0.55| YES               | Fallback to geometric level  |
          * | classifier trained, P < 0.8        | NO                | Uncertain — require 3 frames |
          * | sim < 0.55                         | NO                | Weak match — require 3 frames|
+         *
+         * `sim` is the similarity the cascade gated the candidate on: OSNet for a
+         * person candidate with OSNet on both sides, MobileNetV3 otherwise. The
+         * classifier rows apply to the MobileNetV3 path only (#205).
          */
 
         /** Consecutive frames the same detection must win before committing (DeepSORT-style). */
         const val TENTATIVE_MIN_FRAMES = 3
         /** IoU threshold to consider a detection "the same" across consecutive frames. */
         const val TENTATIVE_IOU_THRESHOLD = 0.3f
-        /** Lowe's ratio test: reject when secondBestSim / bestSim exceeds this (SIFT-style). */
+        /** Lowe's ratio test: reject when rivalSim / winnerSim exceeds this (SIFT-style).
+         *  Both sims are on the same identity signal — see the test in [findBestCandidate]. */
         const val RATIO_TEST_THRESHOLD = 0.85f
 
         // --- Gallery accumulator floor (#110) ---
@@ -301,28 +308,47 @@ class ReacquisitionEngine(
 
     /** Online classifier trained from gallery (positives) + scene negatives. */
     private val _classifier = OnlineClassifier()
-    val classifierTrained: Boolean get() = _classifier.isTrained
+    val classifierTrained: Boolean get() {
+        refreshClassifierIfStale()
+        return _classifier.isTrained
+    }
 
-    /** Retrain classifier when gallery or negatives change enough. */
-    private var _lastTrainPositives = 0
-    private var _lastTrainNegatives = 0
-    private fun maybeRetrainClassifier() {
-        val posCount = _embeddingGallery.size
-        val negCount = _negativeExamples.size
-        // Retrain when we have new data (at least 2 new examples since last train)
-        if (posCount >= 3 && negCount >= 3 &&
-            (posCount + negCount) - (_lastTrainPositives + _lastTrainNegatives) >= 2) {
-            _classifier.train(_embeddingGallery, _negativeExamples)
-            _lastTrainPositives = posCount
-            _lastTrainNegatives = negCount
-            if (_classifier.isTrained) {
-                Log.d(TAG, "Classifier retrained: $posCount positives, $negCount negatives")
-            }
+    /** Frozen negatives the classifier was cold-started with at lock. Kept so
+     *  every retrain sees them next to the live scene negatives (#183). */
+    private var _coldStartNegatives: List<FloatArray> = emptyList()
+
+    /** Set whenever the gallery or the live negatives change; cleared by
+     *  [refreshClassifierIfStale].
+     *
+     *  #183: the old trigger compared list SIZES against the sizes at the last
+     *  train. Two ways that never fired: (1) the cold start recorded its 100
+     *  frozen negatives as "last trained", so gallery (≤12) + live negatives
+     *  (≤10) could never exceed it; (2) both lists are capped FIFOs, so once
+     *  full their contents keep changing while their sizes don't. A dirty flag
+     *  tracks content changes instead. */
+    private var _classifierDirty = false
+
+    /** Retrain on gallery vs (live scene negatives + cold-start frozen sample)
+     *  if either changed since the last train. Lazy on purpose: the classifier
+     *  is only read while searching, and gallery/negatives only change during
+     *  confirmed tracking, so this costs one train per loss instead of one
+     *  per accumulated example on the tracking hot path. */
+    private fun refreshClassifierIfStale() {
+        if (!_classifierDirty) return
+        _classifierDirty = false
+        val negatives = _negativeExamples + _coldStartNegatives
+        _classifier.train(_embeddingGallery, negatives)
+        if (_classifier.isTrained) {
+            Log.d(TAG, "Classifier retrained: ${_embeddingGallery.size} positives, " +
+                "${_negativeExamples.size} live + ${_coldStartNegatives.size} frozen negatives")
         }
     }
 
     /** Classifier prediction for a candidate embedding. Returns [0, 1]. */
-    fun classifierScore(candidate: FloatArray): Float = _classifier.predict(candidate)
+    fun classifierScore(candidate: FloatArray): Float {
+        refreshClassifierIfStale()
+        return _classifier.predict(candidate)
+    }
 
     /** Embeddings of rejected candidates — sharpens identity boundary. */
     private val _negativeExamples = mutableListOf<FloatArray>()
@@ -334,6 +360,7 @@ class ReacquisitionEngine(
         _negativeExamples.add(embedding.copyOf())
         _negativeCentroid = computeCentroid(_negativeExamples)
         _liveStatsDirty = true
+        _classifierDirty = true
     }
 
     // ---------------------------------------------------------------------
@@ -466,10 +493,22 @@ class ReacquisitionEngine(
     }
 
     /**
-     * Override gate decision: prefer the calibrated z-score; fall back to the raw-
-     * cosine threshold only when z-stats are unavailable (no live cohort and no
-     * frozen pool). Returns true when the embedding evidence is strong enough to
-     * bypass the corresponding hard filter.
+     * Override gate decision. Returns true when the embedding evidence is strong
+     * enough to bypass the corresponding hard filter.
+     *
+     * OSNet path (person candidate, OSNet on both sides): prefer the calibrated
+     * z-score; fall back to the raw-cosine threshold only when z-stats are
+     * unavailable (cohort below [MIN_COHORT_FOR_ZNORM]).
+     *
+     * MobileNetV3 path (#203): the raw-cosine threshold is REQUIRED. The MNV3
+     * cohort is whatever else the detector saw next to the lock — cross-category
+     * furniture, lamps — so its mean sits far below any same-category candidate
+     * and its σ sits at the floor; the ranking code refuses to use that z for
+     * the same reason (see the `hasAppearance` branch in [scoreCandidate]).
+     * Letting it stand in for the raw threshold re-locked a cup after 2 frames
+     * at raw sim 0.42 because z was 7.47. On this path the z-score can still
+     * withhold the override (raw is high, but no higher than the scene's own
+     * impostors); it can no longer grant it.
      */
     private fun overridePasses(
         candidate: TrackedObject,
@@ -478,7 +517,11 @@ class ReacquisitionEngine(
         rawThresh: Float,
     ): Boolean {
         val z = effectiveAppearanceZ(candidate)
-        return if (z != null) z >= zThresh else rawSim >= rawThresh
+        return if (isOnReIdPath(candidate)) {
+            if (z != null) z >= zThresh else rawSim >= rawThresh
+        } else {
+            rawSim >= rawThresh && (z == null || z >= zThresh)
+        }
     }
 
     /** Add a scene negative — an embedding from a non-locked detection seen during tracking.
@@ -491,7 +534,6 @@ class ReacquisitionEngine(
         // poisons the classifier boundary. Only genuine scene objects (sim < 0.85) qualify.
         if (sim < 0.85f) {
             addNegativeExample(embedding)
-            maybeRetrainClassifier()
             Log.d(TAG, "Scene negative added (sim=${"%.3f".format(sim)}) — total=${_negativeExamples.size}")
         }
     }
@@ -617,8 +659,8 @@ class ReacquisitionEngine(
         _roster.seedLock(face = faceEmbedding, body = reIdEmbedding, frameIdx = 0)
         _observationFrame = 0
         _classifier.clear()
-        _lastTrainPositives = 0
-        _lastTrainNegatives = 0
+        _coldStartNegatives = emptyList()
+        _classifierDirty = false
         lockedColorHistogram = colorHist?.copyOf()
         lockedReIdEmbedding = reIdEmbedding?.copyOf()
         lockedFaceEmbedding = faceEmbedding?.copyOf()
@@ -661,11 +703,8 @@ class ReacquisitionEngine(
                 frozenNegativesMobileNet.shuffled(java.util.Random(trackingId.toLong()))
                     .take(CLASSIFIER_COLD_START_NEGATIVES)
             } else frozenNegativesMobileNet
+            _coldStartNegatives = negSample
             _classifier.train(_embeddingGallery, negSample)
-            if (_classifier.isTrained) {
-                _lastTrainPositives = _embeddingGallery.size
-                _lastTrainNegatives = negSample.size
-            }
         }
 
         val floorStr = buildString {
@@ -710,7 +749,7 @@ class ReacquisitionEngine(
         }
         _embeddingGallery.add(embedding.copyOf())
         recomputeCentroid()
-        maybeRetrainClassifier()
+        _classifierDirty = true
         _liveStatsDirty = true
     }
 
@@ -735,8 +774,8 @@ class ReacquisitionEngine(
         _roster.clear()
         _observationFrame = 0
         _classifier.clear()
-        _lastTrainPositives = 0
-        _lastTrainNegatives = 0
+        _coldStartNegatives = emptyList()
+        _classifierDirty = false
         lockedColorHistogram = null
         lockedReIdEmbedding = null
         lockedFaceEmbedding = null
@@ -793,11 +832,20 @@ class ReacquisitionEngine(
             return null
         }
 
+        // MobileNetV3 gallery similarity — for the log lines below.
         val sim = if (hasEmbeddings && candidate.embedding != null) {
             bestGallerySimilarity(candidate.embedding!!)
         } else 0f
+        // #205: the bypass must be decided on the signal the cascade gated and
+        // ranked this candidate on. For a person candidate with OSNet on both
+        // sides that is OSNet — the same value [scoreCandidate] hands to
+        // [overridePasses]. Passing the MNV3 similarity here let a person skip
+        // confirmation on "same kind of clothing, same background" (logged:
+        // sim=0.767 reId=0.659, inside the different-person OSNet band).
+        val onReIdPath = isOnReIdPath(candidate)
+        val overrideSim = effectiveAppearanceSim(candidate)
         val strongMatch = overridePasses(
-            candidate, sim,
+            candidate, overrideSim,
             zThresh = Z_TENTATIVE_BYPASS_THRESHOLD,
             rawThresh = APPEARANCE_OVERRIDE_THRESHOLD,
         )
@@ -811,16 +859,24 @@ class ReacquisitionEngine(
         //   - Classifier trained + confident (P ≥ 0.8): bypass — learned boundary says yes
         //   - Classifier trained + uncertain (P < 0.8): require tentative
         //   - Classifier NOT trained: bypass if z ≥ 1.0 OR raw fallback sim ≥ 0.55
-        val clsP = if (_classifier.isTrained && candidate.embedding != null)
-            _classifier.predict(candidate.embedding!!) else -1f
-        val geometricOverrideForTentative = overridePasses(
-            candidate, sim,
-            zThresh = Z_GEOMETRIC_OVERRIDE_THRESHOLD,
-            rawThresh = GEOMETRIC_OVERRIDE_THRESHOLD,
-        )
-        val skipTentative = strongMatch ||
-            (clsP >= 0.8f) ||
-            (clsP < 0f && hasEmbeddings && geometricOverrideForTentative)
+        //
+        // The classifier rows apply to the MNV3 path only (#205). The classifier
+        // is trained on MNV3 embeddings, which don't carry person-instance
+        // identity, so on the OSNet path only a strong OSNet match bypasses.
+        val skipTentative = if (onReIdPath) {
+            strongMatch
+        } else {
+            val clsP = if (classifierTrained && candidate.embedding != null)
+                _classifier.predict(candidate.embedding!!) else -1f
+            val geometricOverrideForTentative = overridePasses(
+                candidate, overrideSim,
+                zThresh = Z_GEOMETRIC_OVERRIDE_THRESHOLD,
+                rawThresh = GEOMETRIC_OVERRIDE_THRESHOLD,
+            )
+            strongMatch ||
+                (clsP >= 0.8f) ||
+                (clsP < 0f && hasEmbeddings && geometricOverrideForTentative)
+        }
         if (!skipTentative) {
             val prevBox = tentativeBox
             val candBox = candidate.boundingBox
@@ -921,7 +977,7 @@ class ReacquisitionEngine(
                     val marginStr = if (candidate.embedding != null && _negativeExamples.isNotEmpty()) {
                         " margin=${fmtF(prototypeMargin(candidate.embedding!!))}"
                     } else ""
-                    val clsStr = if (_classifier.isTrained && candidate.embedding != null) {
+                    val clsStr = if (classifierTrained && candidate.embedding != null) {
                         " cls=${fmtF(_classifier.predict(candidate.embedding!!))}"
                     } else ""
                     // Z-norm diagnostics (#102 Phase 1) — null when cohort < MIN_COHORT_FOR_ZNORM.
@@ -950,20 +1006,43 @@ class ReacquisitionEngine(
         val best = sortedScored[0]
 
         // --- Lowe's ratio test (SIFT-style) ---
-        // Compares embedding similarity (not final score) intentionally: the ratio test
+        // Compares identity similarity (not final score) intentionally: the ratio test
         // asks "can the embedder tell these apart?" not "do other signals differ?"
         // Two candidates with similar embedding but different color/position are still
         // ambiguous from an identity standpoint — other signals are noisy tiebreakers.
-        // Uses the SAME embedding signal that drove the gate (OSNet for person-person,
-        // MobileNetV3 elsewhere). Otherwise ambiguity-by-MobileNetV3 could falsely
-        // reject pairs that OSNet clearly distinguishes (#67 review).
-        if (sortedScored.size >= 2 && hasEmbeddings) {
-            val bestSim = effectiveAppearanceSim(best.first)
-            val secondSim = effectiveAppearanceSim(sortedScored[1].first)
-            if (bestSim > 0f && secondSim > 0f) {
-                val ratio = secondSim / bestSim
+        //
+        // #206: the comparison must be like with like. The score winner is compared
+        // with EVERY other survivor (not just the score runner-up — the closest
+        // identity rival can rank third on score), signal by signal, using only
+        // signals both of them have (see [sharedIdentitySims]). The old code took
+        // one similarity per candidate (OSNet if it had one, MNV3 otherwise), so
+        // it could divide an MNV3 cosine by an OSNet cosine, and it never looked
+        // at face, so two people the face embedder separates cleanly were still
+        // "ambiguous" whenever their body sims were within 15% — the normal case
+        // on device.
+        //
+        // A rival is a near-tie when, on every signal the pair shares, its
+        // similarity is within RATIO_TEST_THRESHOLD of the winner's. That
+        // includes the rival having the HIGHER similarity: then the identity
+        // signal contradicts the score order and we wait rather than commit to
+        // the lower-similarity candidate. One signal that separates the pair in
+        // the winner's favour is enough to clear it.
+        if (sortedScored.size >= 2) {
+            var worst: Triple<String, Float, Float>? = null  // signal, winnerSim, rivalSim
+            for (i in 1 until sortedScored.size) {
+                // The signal that separates this rival best (lowest rival/winner).
+                val pair = sharedIdentitySims(best.first, sortedScored[i].first)
+                    .filter { it.second > 0f && it.third > 0f }
+                    .minByOrNull { it.third / it.second } ?: continue
+                val w = worst
+                if (w == null || pair.third / pair.second > w.third / w.second) worst = pair
+            }
+            val w = worst
+            if (w != null) {
+                val (signal, winnerSim, rivalSim) = w
+                val ratio = rivalSim / winnerSim
                 if (ratio > RATIO_TEST_THRESHOLD) {
-                    if (logThis) dualLog(Log.DEBUG, "  RATIO_REJECT: best=${fmtF(bestSim)} second=${fmtF(secondSim)} ratio=${fmtF(ratio)} > ${fmtF(RATIO_TEST_THRESHOLD)} — ambiguous, waiting")
+                    if (logThis) dualLog(Log.DEBUG, "  RATIO_REJECT: best=${fmtF(winnerSim)} second=${fmtF(rivalSim)} ratio=${fmtF(ratio)} > ${fmtF(RATIO_TEST_THRESHOLD)} signal=$signal — ambiguous, waiting")
                     return null
                 }
             }
@@ -1254,7 +1333,7 @@ class ReacquisitionEngine(
             // Discriminative scoring: classifier > prototype margin > raw cosine.
             // The classifier learns a decision boundary from positives+negatives.
             // Falls back to prototype margin when classifier isn't trained yet.
-            val clsScore = if (_classifier.isTrained) _classifier.predict(candidate.embedding!!) else -1f
+            val clsScore = if (classifierTrained) _classifier.predict(candidate.embedding!!) else -1f
             val margin = prototypeMargin(candidate.embedding!!)
             val hasDiscriminator = clsScore >= 0f || margin != 0f
 
@@ -1275,17 +1354,24 @@ class ReacquisitionEngine(
                    (sizeScore * baseSizeW) +
                    (colorScore * baseColorW)
         } else {
-            // No embedding fallback: position + size only
-            val basePosW = 0.50f * positionConfidence
-            val baseSizeW = 0.25f
-            val redistributed = 0.50f * (1f - positionConfidence)
-            val effSizeW = baseSizeW + redistributed * 0.6f
-            val baseBonus = 0.25f + redistributed * 0.4f
-
-            return (positionScore * basePosW) +
-                   (sizeScore * effSizeW) +
-                   baseBonus +
-                   0f
+            // No identity signal at all (no face, OSNet or gallery embedding to
+            // compare): the only evidence that this is the locked object is
+            // continuity — same category, near where it was, about the same
+            // size, shortly after it was lost. That evidence expires with
+            // [positionConfidence]: once the camera has had time to move, a
+            // same-category detection somewhere in frame says nothing.
+            //
+            // #202: the old formula moved the decayed position weight into the
+            // size term and a constant, so at positionConfidence = 0 the score
+            // was 0.45 + 0.55 * sizeScore — never below minScoreThreshold — while
+            // the position and size gates had expanded to 1.5 and 6x. Any
+            // same-category candidate was re-locked ~1s after the loss. The
+            // branches above redistribute decayed position weight to an identity
+            // signal; here there is none to receive it, so the whole continuity
+            // score decays instead. At positionConfidence = 1 this is the old
+            // formula unchanged.
+            val continuity = (positionScore * 0.50f) + (sizeScore * 0.25f) + 0.25f
+            return continuity * positionConfidence
         }
     }
 
@@ -1402,22 +1488,66 @@ class ReacquisitionEngine(
         return ImpostorStats(mean, std, sims.size)
     }
 
+    /** True when [candidate] is gated and ranked on OSNet: a person lock and a
+     *  person candidate with OSNet embeddings on both sides. Same condition as
+     *  `hasReId` in [scoreCandidate]. */
+    private fun isOnReIdPath(candidate: TrackedObject): Boolean =
+        lockedIsPerson && candidate.label == "person" &&
+            lockedReIdEmbedding != null && candidate.reIdEmbedding != null
+
     /**
-     * Effective appearance similarity used by the gate, scoring, and ratio test.
-     * Matches the OSNet-vs-MobileNetV3 split in [scoreCandidate]: person-person
-     * comparisons (both sides have OSNet) use OSNet cosine; everything else
-     * uses MobileNetV3 against the gallery.
+     * Effective appearance similarity for the override decisions in [processFrame]
+     * — the raw value handed to [overridePasses]. Matches the OSNet-vs-MobileNetV3
+     * split in [scoreCandidate] (`appearanceScore`): person-person comparisons
+     * (both sides have OSNet) use OSNet cosine; everything else uses MobileNetV3
+     * against the gallery.
      */
     private fun effectiveAppearanceSim(candidate: TrackedObject): Float {
-        val candidateIsPerson = candidate.label == "person"
-        val hasReId = lockedIsPerson && candidateIsPerson &&
-            lockedReIdEmbedding != null && candidate.reIdEmbedding != null
+        val hasReId = isOnReIdPath(candidate)
         return when {
             hasReId -> cosineSimilarity(lockedReIdEmbedding!!, candidate.reIdEmbedding!!).coerceIn(0f, 1f)
             hasEmbeddings && candidate.embedding != null ->
                 bestGallerySimilarity(candidate.embedding!!).coerceIn(0f, 1f)
             else -> 0f
         }
+    }
+
+    /**
+     * Similarities to the lock for [a] and [b] on each identity signal that BOTH
+     * candidates have, as (signal name, sim of a, sim of b). Person-identity
+     * signals first: face and OSNet re-ID, whichever the pair shares. MobileNetV3
+     * is returned only when they share neither — it is blind to person-instance
+     * identity, so it must not clear a pair that face/OSNet call a tie.
+     * Used by the ratio test so it never compares across signals (#206).
+     */
+    private fun sharedIdentitySims(a: TrackedObject, b: TrackedObject): List<Triple<String, Float, Float>> {
+        val out = ArrayList<Triple<String, Float, Float>>(2)
+        val lockFace = lockedFaceEmbedding
+        val aFace = a.faceEmbedding
+        val bFace = b.faceEmbedding
+        if (lockFace != null && aFace != null && bFace != null) {
+            out.add(Triple("face",
+                cosineSimilarity(lockFace, aFace).coerceIn(0f, 1f),
+                cosineSimilarity(lockFace, bFace).coerceIn(0f, 1f)))
+        }
+        val lockReId = lockedReIdEmbedding
+        val aReId = a.reIdEmbedding
+        val bReId = b.reIdEmbedding
+        if (lockedIsPerson && a.label == "person" && b.label == "person" &&
+            lockReId != null && aReId != null && bReId != null) {
+            out.add(Triple("reId",
+                cosineSimilarity(lockReId, aReId).coerceIn(0f, 1f),
+                cosineSimilarity(lockReId, bReId).coerceIn(0f, 1f)))
+        }
+        if (out.isNotEmpty()) return out
+        val aEmb = a.embedding
+        val bEmb = b.embedding
+        if (hasEmbeddings && aEmb != null && bEmb != null) {
+            out.add(Triple("mnv3",
+                bestGallerySimilarity(aEmb).coerceIn(0f, 1f),
+                bestGallerySimilarity(bEmb).coerceIn(0f, 1f)))
+        }
+        return out
     }
 
     /** Log to both logcat and session file. */
