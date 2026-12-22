@@ -26,23 +26,29 @@ data class FramingInput(
     val status: TrackingStatus,
     val subject: RectF?,        // locked subject bbox; null when not locked
     val face: FaceFraming?,     // locked subject's face; null if none detected
-    val rollDeg: Float,         // camera roll vs gravity (deg); + = tilted clockwise
+    val rollDeg: Float,         // camera roll vs gravity (deg), 0 = upright portrait, ±90 = landscape
     val zoomRatio: Float,
     val minZoom: Float,
     val maxZoom: Float,
     val target: FramingTarget,
     val frameTimeMs: Long,
+    val isFrontCamera: Boolean = false,
+    // Camera2 mirrors front-camera output in SurfaceTexture.getTransformMatrix by default
+    // (OutputConfiguration.MIRROR_MODE_AUTO), and SurfaceTextureFrameReader applies that matrix.
+    val frontFrameMirrored: Boolean = true,
 )
 
-/** Result of one assessment. driftX/driftY are regionCenter→bullseye in [-1,1] (for haptics). */
+/** Result of one assessment. cues = every true correction, highest priority first. driftX/driftY are regionCenter→bullseye in [-1,1] (for haptics). */
 data class FramingAssessment(
-    val cue: Cue,
+    val cues: List<Cue>,
     val bullseye: PointF,
     val desiredOccupancy: Float,
     val driftX: Float,
     val driftY: Float,
     val satisfied: Boolean,
-)
+) {
+    val cue: Cue get() = cues.firstOrNull() ?: Cue.NONE
+}
 
 /**
  * Coarse head yaw from BlazeFace keypoints. When the head turns, the nose tip shifts toward the
@@ -64,8 +70,8 @@ fun estimateYawDeg(rightEye: PointF, leftEye: PointF, nose: PointF): Float? {
 fun cuePhrase(cue: Cue): String? = when (cue) {
     Cue.NONE -> null
     Cue.LEVEL -> "level the camera"
-    Cue.MOVE_LEFT -> "move left"
-    Cue.MOVE_RIGHT -> "move right"
+    Cue.MOVE_LEFT -> "pan left"
+    Cue.MOVE_RIGHT -> "pan right"
     Cue.TILT_UP -> "tilt up"
     Cue.TILT_DOWN -> "tilt down"
     Cue.STEP_CLOSER -> "step closer"

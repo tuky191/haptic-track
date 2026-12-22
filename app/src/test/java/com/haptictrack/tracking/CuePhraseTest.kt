@@ -15,5 +15,8 @@ class CuePhraseTest {
             assertTrue("blank phrase for $c", p!!.isNotBlank())
         }
     }
-    @Test fun `move left says left`() { assertEquals("move left", cuePhrase(Cue.MOVE_LEFT)) }
+    @Test fun `horizontal cues name the camera action`() {
+        assertEquals("pan left", cuePhrase(Cue.MOVE_LEFT))
+        assertEquals("pan right", cuePhrase(Cue.MOVE_RIGHT))
+    }
 }
