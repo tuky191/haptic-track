@@ -454,7 +454,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         toggleStealthMode()
     }
 
+    /** A rebind kills an active recording. Covers the gap before its Start event too. */
+    private val rebindBlocked
+        get() = recordingManager.isRecording || _uiState.value.isRecording
+
+    /** Needs a rebind; blocked while recording. */
     fun toggleIspStabilization() {
+        if (rebindBlocked) return
         val newValue = !_uiState.value.ispStabilization
         cameraManager.ispStabilizationEnabled = newValue
         _uiState.update { it.copy(ispStabilization = newValue) }
@@ -514,7 +520,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     /** Recording preset: 4K30 ↔ FHD 1080p60 + vendor VDIS. Needs a rebind; blocked while recording. */
     fun toggleFhd60Vdis() {
-        if (_uiState.value.isRecording) return
+        if (rebindBlocked) return
         val newValue = !_uiState.value.fhd60Vdis
         cameraManager.fhd60VdisPreset = newValue
         _uiState.update { it.copy(fhd60Vdis = newValue) }
