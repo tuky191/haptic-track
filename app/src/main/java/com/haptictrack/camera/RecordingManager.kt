@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ContentValues
 import android.content.Context
 import android.os.Environment
+import android.os.SystemClock
 import android.provider.MediaStore
 import androidx.annotation.RequiresPermission
 import androidx.camera.video.MediaStoreOutputOptions
@@ -15,15 +16,20 @@ import java.util.Locale
 
 class RecordingManager(private val context: Context) {
 
-    private var activeRecording: Recording? = null
+    private val session = RecordingSession<Recording>()
 
     val isRecording: Boolean
-        get() = activeRecording != null
+        get() = session.isRecording
 
+    /**
+     * [onFinalized] fires for every recording, including one that has already been superseded.
+     * `failed` is false for a clean stop and for a user cancel before any data was written.
+     */
     @RequiresPermission(Manifest.permission.RECORD_AUDIO)
     fun startRecording(
         videoCapture: VideoCapture<androidx.camera.video.Recorder>,
-        onEvent: (VideoRecordEvent) -> Unit
+        onStarted: () -> Unit,
+        onFinalized: (event: VideoRecordEvent.Finalize, isLatest: Boolean, failed: Boolean) -> Unit
     ) {
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())
         val contentValues = ContentValues().apply {
@@ -37,14 +43,26 @@ class RecordingManager(private val context: Context) {
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI
         ).setContentValues(contentValues).build()
 
-        activeRecording = videoCapture.output
+        val pending = videoCapture.output
             .prepareRecording(context, outputOptions)
             .withAudioEnabled()
-            .start(context.mainExecutor, onEvent)
+
+        val token = session.begin(SystemClock.elapsedRealtime())
+        val recording = pending.start(context.mainExecutor) { event ->
+            when (event) {
+                is VideoRecordEvent.Start -> if (session.isActive(token)) onStarted()
+                is VideoRecordEvent.Finalize -> {
+                    val outcome = session.onFinalize(token)
+                    val emptyCancel = outcome.cancelledEarly &&
+                        event.error == VideoRecordEvent.Finalize.ERROR_NO_VALID_DATA
+                    onFinalized(event, outcome.isLatest, event.hasError() && !emptyCancel)
+                }
+            }
+        }
+        if (!session.attach(token, recording)) recording.stop()
     }
 
     fun stopRecording() {
-        activeRecording?.stop()
-        activeRecording = null
+        session.stop(SystemClock.elapsedRealtime())?.stop()
     }
 }

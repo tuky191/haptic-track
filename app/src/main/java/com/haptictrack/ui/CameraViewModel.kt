@@ -3,7 +3,6 @@ package com.haptictrack.ui
 import android.app.Application
 import android.graphics.RectF
 import android.util.Log
-import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.LifecycleOwner
@@ -158,7 +157,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         cameraManager.getMinZoom(),
                         cameraManager.getMaxZoom()
                     ).also { cameraManager.setZoomTarget(it) }
-                } else null
+                } else {
+                    // Auto-zoom isn't driving (idle, sentry, pending sentry lock): follow the camera
+                    // so the next lock starts from the zoom the user is looking at.
+                    cameraManager.currentZoom.also { zoomController.syncTo(it) }
+                }
 
                 // Single updateTrackingStatus call per frame: guidance path or passthrough.
                 val mode = _uiState.value.guidanceMode
@@ -202,7 +205,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         detectedObjects = displayObjects,
                         sourceImageWidth = imgWidth,
                         sourceImageHeight = imgHeight,
-                        currentZoomRatio = targetZoom ?: current.currentZoomRatio,
+                        currentZoomRatio = targetZoom,
                         lockedContour = if (effectiveStatus == TrackingStatus.LOCKED) contour else
                             if (effectiveStatus == TrackingStatus.LOST) current.lockedContour else emptyList(),
                         sentryPhase = sentry?.phase ?: com.haptictrack.tracking.SentryPhase.OFF
@@ -214,7 +217,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             sentry = SentryController(
                 criteria = { _uiState.value.sentryCriteria },
                 setZoomTarget = { cameraManager.setZoomTarget(it) },
-                currentZoom = { cameraManager.gyroStabilizer.zoomRatio },
+                currentZoom = { cameraManager.currentZoom },
                 minZoom = { cameraManager.getMinZoom() },
                 maxZoom = { cameraManager.getMaxZoom() },
                 classify = { obj -> tracker.classifyPersonAttributes(obj.boundingBox) },
@@ -280,7 +283,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (tapped != null) {
             objectTracker.lockOnObject(tapped.id, tapped.boundingBox, tapped.label)
             _uiState.update { it.copy(status = TrackingStatus.LOCKED, trackedObject = tapped) }
-            if (!_uiState.value.isRecording) toggleRecording()
+            if (!recordingManager.isRecording) toggleRecording()
             // ISP tracker probe: register the same box with the Qualcomm hardware
             // tracker for side-by-side comparison (logcat tag IspTracker)
             cameraManager.ispTrackerRegister(tapped.boundingBox, cameraManager.gyroStabilizer.zoomRatio)
@@ -291,7 +294,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
      *  (the next frame's normal flow reflects LOCKED once the async lock applies). */
     private fun sentryLock(obj: TrackedObject) {
         objectTracker.lockOnObject(obj.id, obj.boundingBox, obj.label)
-        if (!_uiState.value.isRecording) toggleRecording()
+        if (!recordingManager.isRecording) toggleRecording()
         Log.i(TAG, "Sentry auto-locked person id=${obj.id}")
     }
 
@@ -364,8 +367,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
      * (e.g. 1.05 = 5% zoom in, 0.95 = 5% zoom out).
      */
     fun onPinchZoom(scaleFactor: Float) {
-        val currentZoom = zoomController.getCurrentZoom()
-        val newZoom = currentZoom * scaleFactor
+        val newZoom = cameraManager.currentZoom * scaleFactor
         val appliedZoom = zoomController.setManualZoom(
             newZoom, cameraManager.getMinZoom(), cameraManager.getMaxZoom()
         )
@@ -391,7 +393,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (!isTrackerReady) return
         val state = _uiState.value
 
-        if (state.isRecording) {
+        if (recordingManager.isRecording) {
             // Recording → stop recording (toggleRecording also clears tracking)
             toggleRecording()
             return
@@ -452,7 +454,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         toggleStealthMode()
     }
 
+    /** A rebind kills an active recording. Covers the gap before its Start event too. */
+    private val rebindBlocked
+        get() = recordingManager.isRecording || _uiState.value.isRecording
+
+    /** Needs a rebind; blocked while recording. */
     fun toggleIspStabilization() {
+        if (rebindBlocked) return
         val newValue = !_uiState.value.ispStabilization
         cameraManager.ispStabilizationEnabled = newValue
         _uiState.update { it.copy(ispStabilization = newValue) }
@@ -512,7 +520,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     /** Recording preset: 4K30 ↔ FHD 1080p60 + vendor VDIS. Needs a rebind; blocked while recording. */
     fun toggleFhd60Vdis() {
-        if (_uiState.value.isRecording) return
+        if (rebindBlocked) return
         val newValue = !_uiState.value.fhd60Vdis
         cameraManager.fhd60VdisPreset = newValue
         _uiState.update { it.copy(fhd60Vdis = newValue) }
@@ -541,13 +549,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             cameraManager.gyroStabilizer.endBenchCapture()
         }
         objectTracker.clearLock()
-        zoomController.reset()
+        val cameraZoom = cameraManager.currentZoom  // clearing leaves the view where it is
+        zoomController.reset(cameraZoom)
         cameraManager.ispTrackerCancel()
         sentry?.onLockCleared()  // re-arm scanning if sentry still on
         guidanceEngine.reset()
         hapticManager.updateTrackingStatus(TrackingStatus.IDLE)
         _uiState.update {
-            TrackingUiState(status = TrackingStatus.IDLE, isRecording = false, captureMode = it.captureMode, stealthMode = it.stealthMode, isReady = it.isReady, ispStabilization = it.ispStabilization, gyroEis = it.gyroEis, gyroStrength = it.gyroStrength, adaptiveEis = it.adaptiveEis, leashEnabled = it.leashEnabled, oisCompensation = it.oisCompensation, translationEis = it.translationEis, horizonLock = it.horizonLock, fhd60Vdis = it.fhd60Vdis, trackingFilter = it.trackingFilter, hapticStrength = it.hapticStrength, sentryEnabled = it.sentryEnabled, sentryCriteria = it.sentryCriteria, sentryPhase = sentry?.phase ?: com.haptictrack.tracking.SentryPhase.OFF, guidanceMode = it.guidanceMode, framingTarget = it.framingTarget)
+            TrackingUiState(status = TrackingStatus.IDLE, isRecording = false, currentZoomRatio = cameraZoom, captureMode = it.captureMode, stealthMode = it.stealthMode, isReady = it.isReady, ispStabilization = it.ispStabilization, gyroEis = it.gyroEis, gyroStrength = it.gyroStrength, adaptiveEis = it.adaptiveEis, leashEnabled = it.leashEnabled, oisCompensation = it.oisCompensation, translationEis = it.translationEis, horizonLock = it.horizonLock, fhd60Vdis = it.fhd60Vdis, trackingFilter = it.trackingFilter, hapticStrength = it.hapticStrength, sentryEnabled = it.sentryEnabled, sentryCriteria = it.sentryCriteria, sentryPhase = sentry?.phase ?: com.haptictrack.tracking.SentryPhase.OFF, guidanceMode = it.guidanceMode, framingTarget = it.framingTarget)
         }
     }
 
@@ -568,26 +577,25 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             ).also { it.mkdirs() }
             cameraManager.gyroStabilizer.startBenchCapture(benchDir)
 
-            recordingManager.startRecording(cameraManager.videoCapture) { event ->
-                when (event) {
-                    is VideoRecordEvent.Start ->
-                        _uiState.update { it.copy(isRecording = true, recordingError = false) }
-                    is VideoRecordEvent.Finalize -> {
+            recordingManager.startRecording(
+                cameraManager.videoCapture,
+                onStarted = { _uiState.update { it.copy(isRecording = true, recordingError = false) } },
+                onFinalized = { event, isLatest, failed ->
+                    if (event.hasError()) {
+                        Log.w("Recording", "Finalize error=${event.error} failed=$failed: ${event.cause?.message}")
+                    }
+                    // A failure means the recording died unexpectedly (screen-off teardown, mic
+                    // revoked, storage full). Surface it loudly so a hands-free failure isn't silent.
+                    // Don't alarm if we're backgrounded — that teardown is the user's own
+                    // doing (home/app-switch), not a failure they need buzzed about.
+                    if (failed && appForeground) hapticManager.recordingFailureAlert()
+                    // The UI flag and bench capture already belong to a newer recording otherwise.
+                    if (isLatest) {
                         cameraManager.gyroStabilizer.endBenchCapture()
-                        // A clean user stop finalizes with ERROR_NONE; any error here means the
-                        // recording died unexpectedly (screen-off teardown, mic revoked, storage
-                        // full). Surface it loudly so a hands-free failure isn't silent.
-                        val errored = event.hasError()
-                        if (errored) {
-                            android.util.Log.w("Recording", "Finalize error=${event.error}: ${event.cause?.message}")
-                            // Don't alarm if we're backgrounded — that teardown is the user's own
-                            // doing (home/app-switch), not a failure they need buzzed about.
-                            if (appForeground) hapticManager.recordingFailureAlert()
-                        }
-                        _uiState.update { it.copy(isRecording = false, recordingError = errored) }
+                        _uiState.update { it.copy(isRecording = false, recordingError = failed) }
                     }
                 }
-            }
+            )
         }
     }
 

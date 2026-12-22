@@ -25,14 +25,25 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        if (keyCode == KeyEvent.KEYCODE_VOLUME_DOWN) {
-            viewModel.onVolumeDown()
-            return true
-        }
-        if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
-            viewModel.onVolumeUp()
-            return true
-        }
-        return super.onKeyDown(keyCode, event)
+        val consumed = handleVolumeKey(
+            keyCode, event?.repeatCount ?: 0, viewModel::onVolumeDown, viewModel::onVolumeUp
+        )
+        return consumed || super.onKeyDown(keyCode, event)
     }
+}
+
+/** Returns true if the key was a volume key. A held key auto-repeats: consumed, but acts only once. */
+internal fun handleVolumeKey(
+    keyCode: Int,
+    repeatCount: Int,
+    onVolumeDown: () -> Unit,
+    onVolumeUp: () -> Unit
+): Boolean {
+    val action = when (keyCode) {
+        KeyEvent.KEYCODE_VOLUME_DOWN -> onVolumeDown
+        KeyEvent.KEYCODE_VOLUME_UP -> onVolumeUp
+        else -> return false
+    }
+    if (repeatCount == 0) action()
+    return true
 }
