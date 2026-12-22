@@ -20,6 +20,8 @@ class ObjectTracker(
     private val visualTracker: VisualTracker = VisualTracker(context),
     /** Provides physical device orientation; set from ViewModel. */
     var deviceRotationProvider: (() -> Int)? = null,
+    /** Provides the applied camera zoom ratio; set from ViewModel. Null = no zoom (tests). */
+    var zoomRatioProvider: (() -> Float)? = null,
     /** Called when a tracking session starts (dir) or ends (null). */
     var onSessionDir: ((java.io.File?) -> Unit)? = null
 ) {
@@ -175,6 +177,12 @@ class ObjectTracker(
     private val VT_RESEAT_DISAGREEMENT_RATIO = 1.3f // condition 2
     private val VT_RESEAT_COOLDOWN = 10 // skip reseat for N frames after one fires
     private var vtLockedBoxArea = 0f  // area of VT's init box (normalized 0..1)
+    private var vtLockedBoxZoom = 0f  // zoom ratio when vtLockedBoxArea was taken (0 = unknown)
+
+    private fun setVtReferenceArea(area: Float) {
+        vtLockedBoxArea = area
+        vtLockedBoxZoom = zoomRatioProvider?.invoke() ?: 0f
+    }
     private var vtReseatCooldown = 0
 
     private val bboxSmoother = BboxSmoother()
@@ -422,7 +430,7 @@ class ObjectTracker(
                 result.gallery, result.colorHist,
                 cocoLabel = result.label, reIdEmbedding = result.reIdEmb, faceEmbedding = result.faceEmb)
             visualTracker.init(result.snapshotBmp, result.boundingBox)
-            vtLockedBoxArea = result.boundingBox.width() * result.boundingBox.height()
+            setVtReferenceArea(result.boundingBox.width() * result.boundingBox.height())
             bboxSmoother.reset()
 
             for (neg in result.sceneNegatives) reacquisition.addSceneNegative(neg)
@@ -568,6 +576,10 @@ class ObjectTracker(
                     }
 
                     val lockedIsPerson = reacquisition.lockedIsPerson
+                    // VT's init area at the current zoom, so growth and the size-drift
+                    // kill measure the tracker, not auto-zoom (#186).
+                    var vtRefArea = zoomRebasedArea(
+                        vtLockedBoxArea, vtLockedBoxZoom, zoomRatioProvider?.invoke() ?: 0f)
                     val matchedDet: TrackedObject? = if (skipDetector) null else {
                         // Confirmation = detection overlaps VT's position.
                         // Accept same-category at low IoU (0.15) or any category at high IoU (0.4).
@@ -607,15 +619,33 @@ class ObjectTracker(
                             val detBox = matchedDet.boundingBox
                             val detArea = detBox.width() * detBox.height()
                             val vtArea = vtBox.width() * vtBox.height()
-                            val growthRatio = if (vtLockedBoxArea > 0f) vtArea / vtLockedBoxArea else 1f
+                            val growthRatio = if (vtRefArea > 0f) vtArea / vtRefArea else 1f
                             val disagreementRatio = if (detArea > 0f) vtArea / detArea else 1f
                             // Both conditions: VT has grown since init AND VT is
                             // larger than detector. Either alone is a false positive
                             // (legitimate zoom or sizing-convention mismatch).
-                            if (growthRatio > VT_RESEAT_GROWTH_RATIO &&
-                                disagreementRatio > VT_RESEAT_DISAGREEMENT_RATIO) {
+                            // matchedDet is only "smallest box overlapping VT" (#186):
+                            // it must also sit on VT's centre and embed as the lock
+                            // before VT is moved onto it.
+                            var reseat = isReseatCandidate(vtBox, detBox, vtRefArea,
+                                VT_RESEAT_GROWTH_RATIO, VT_RESEAT_DISAGREEMENT_RATIO)
+                            if (reseat) {
+                                val detRotBox = mapToRotated(detBox.left, detBox.top, detBox.right, detBox.bottom, deviceRot)
+                                val detEmb = appearanceEmbedder.embedWithFallback(bitmap, detRotBox)
+                                val detBody = if (lockedIsPerson && reacquisition.lockedReIdEmbedding != null)
+                                    personReId.embed(bitmap, detRotBox) else null
+                                reseat = reacquisition.matchesLockIdentity(detEmb, detBody)
+                                if (!reseat) {
+                                    // Same cooldown as a reseat, so a refused box is
+                                    // not re-embedded on every detector frame.
+                                    vtReseatCooldown = VT_RESEAT_COOLDOWN
+                                    debugCapture.log("VT_RESEAT refused (identity) growth=${"%.2fx".format(growthRatio)} disagreement=${"%.2fx".format(disagreementRatio)} detBox=[${"%.2f,%.2f,%.2f,%.2f".format(detBox.left, detBox.top, detBox.right, detBox.bottom)}]")
+                                }
+                            }
+                            if (reseat) {
                                 visualTracker.init(bitmap, detBox)
-                                vtLockedBoxArea = detArea
+                                setVtReferenceArea(detArea)
+                                vtRefArea = detArea
                                 templateMismatchCount = 0
                                 // Reset the confirmed-frame counter so accumulation
                                 // doesn't immediately fire on this frame's drifted
@@ -818,8 +848,8 @@ class ObjectTracker(
                     // what we initialized it with, VT has latched onto background
                     // texture (classic "expands to whole screen" drift).
                     val vtBoxArea = vtBox.width() * vtBox.height()
-                    val sizeDrift = vtLockedBoxArea > 0f &&
-                        vtBoxArea > vtLockedBoxArea * VT_BOX_AREA_MAX_RATIO
+                    val sizeDrift = vtRefArea > 0f &&
+                        vtBoxArea > vtRefArea * VT_BOX_AREA_MAX_RATIO
 
                     // If too many frames without detector confirmation, tracker is drifting.
                     // Adaptive: fast-moving subjects get shorter tolerance (drift is more costly).
@@ -832,7 +862,7 @@ class ObjectTracker(
                     val detectorDrift = vtUnconfirmedFrames > adaptiveMaxUnconfirmed
                     if (sizeDrift || templateDrift || detectorDrift) {
                         val reason = when {
-                            sizeDrift -> "box expanded ${"%.1fx".format(vtBoxArea / vtLockedBoxArea)} (area=${"%.3f".format(vtBoxArea)})"
+                            sizeDrift -> "box expanded ${"%.1fx".format(vtBoxArea / vtRefArea)} (area=${"%.3f".format(vtBoxArea)})"
                             templateDrift -> "template mismatch ${templateMismatchCount}x"
                             else -> "$vtUnconfirmedFrames unconfirmed frames (max=$adaptiveMaxUnconfirmed)"
                         }
@@ -1128,7 +1158,7 @@ class ObjectTracker(
             // If re-acquired, re-initialize visual tracker
             if (wasSearching && lockedObject != null && reacquisition.framesLost == 0) {
                 visualTracker.init(bitmap, lockedObject.boundingBox)
-                vtLockedBoxArea = lockedObject.boundingBox.width() * lockedObject.boundingBox.height()
+                setVtReferenceArea(lockedObject.boundingBox.width() * lockedObject.boundingBox.height())
                 templateMismatchCount = 0
                 // Preserve smoothed size across LOST→REACQUIRE when the
                 // reacquire box is close to the old size (same object, detection

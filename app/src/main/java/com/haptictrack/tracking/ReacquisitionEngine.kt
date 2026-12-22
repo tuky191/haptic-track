@@ -722,6 +722,19 @@ class ReacquisitionEngine(
             seedSim > _roster.bestNonLockMatch(null, body).second
     }
 
+    /**
+     * Whether a crop the tracker is about to be (re)initialised on is the lock
+     * (#186): its appearance must clear the same lock-time-gallery floor the
+     * gallery accumulator uses, and for a person lock with a body seed its body
+     * embedding must pass [isLockBody]. False when identity cannot be checked.
+     */
+    internal fun matchesLockIdentity(appearance: FloatArray?, body: FloatArray?): Boolean {
+        if (appearance == null || !hasEmbeddings) return false
+        if (bestLockGallerySimilarity(appearance) <= lockSelfFloor) return false
+        if (lockedIsPerson && lockedReIdEmbedding != null) return body != null && isLockBody(body)
+        return true
+    }
+
     /** Add a new embedding to the gallery (e.g. from a confirmed visual tracker frame). */
     fun addEmbedding(embedding: FloatArray) {
         if (_embeddingGallery.size >= MAX_GALLERY_SIZE) {

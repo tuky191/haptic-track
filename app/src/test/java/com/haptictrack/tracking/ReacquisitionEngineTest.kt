@@ -1823,6 +1823,58 @@ class ReacquisitionEngineTest {
         assertEquals(2, engine.roster.lockSlot!!.bodyGallery.size)
     }
 
+    // --- Lock identity check for tracker (re)initialisation (#186, #214) ---
+
+    /** Full lock-time gallery ([LOCK_AUGMENTATION_COUNT] views, pairwise cosine
+     *  >= 0.8), so lockSelfFloor clamps to 0.40. */
+    private fun lockWithGallery(label: String, body: FloatArray? = null) {
+        engine.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), label,
+            listOf(axis(0), blend(0, 1, 0.8f), axis(0), axis(0), axis(0)),
+            null, cocoLabel = label, reIdEmbedding = body)
+        assertEquals(LOCK_AUGMENTATION_COUNT, engine.embeddingGallery.size)
+        assertEquals(ReacquisitionEngine.LOCK_SELF_FLOOR_MAX, engine.lockSelfFloor, 1e-6f)
+    }
+
+    @Test
+    fun `crop resembling the lock-time gallery passes the identity check`() {
+        lockWithGallery("chair")
+        assertTrue(engine.matchesLockIdentity(blend(0, 2, 0.6f), body = null))
+    }
+
+    @Test
+    fun `crop below the lock self floor fails the identity check`() {
+        lockWithGallery("chair")
+        assertFalse(engine.matchesLockIdentity(blend(0, 2, 0.3f), body = null))
+    }
+
+    @Test
+    fun `accumulated gallery entries do not vouch for a crop`() {
+        // A drifted crop that got into the accumulated part of the gallery must
+        // not make later crops of the same wrong object pass.
+        lockWithGallery("chair")
+        engine.addEmbedding(axis(7))
+        assertFalse(engine.matchesLockIdentity(axis(7), body = null))
+    }
+
+    @Test
+    fun `person crop needs the body to match the lock, not just generic appearance`() {
+        // Child standing in front of the locked adult: MNV3 says "a person"
+        // (well above the floor) but OSNet is in the different-person band.
+        lockWithGallery("person", body = axis(0))
+        val looksLikeAPerson = blend(0, 2, 0.7f)
+        assertFalse(engine.matchesLockIdentity(looksLikeAPerson, body = blend(0, 1, 0.6f)))
+        assertFalse(engine.matchesLockIdentity(looksLikeAPerson, body = null))
+        assertTrue(engine.matchesLockIdentity(looksLikeAPerson, body = blend(0, 1, 0.8f)))
+    }
+
+    @Test
+    fun `identity check fails without a crop embedding or a gallery`() {
+        lockWithGallery("chair")
+        assertFalse(engine.matchesLockIdentity(null, body = null))
+        engine.lock(43, RectF(0.4f, 0.4f, 0.6f, 0.6f), "chair")
+        assertFalse(engine.matchesLockIdentity(axis(0), body = null))
+    }
+
     /** Feed the same detections for N frames to satisfy tentative confirmation. */
     private fun processFramesUntilReacquire(
         detections: List<TrackedObject>,
