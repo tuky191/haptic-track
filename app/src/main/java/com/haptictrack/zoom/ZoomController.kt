@@ -155,8 +155,18 @@ class ZoomController(
         lockedZoom = currentZoom
     }
 
-    fun reset() {
-        currentZoom = 1f
+    /**
+     * Adopt the zoom the camera is actually at. Call whenever something other than this
+     * controller is in charge of the camera (idle, sentry scan), so the next lock or pinch
+     * continues from the current view.
+     */
+    fun syncTo(cameraZoom: Float) {
+        currentZoom = cameraZoom
+        lockedZoom = cameraZoom
+    }
+
+    fun reset(cameraZoom: Float) {
+        syncTo(cameraZoom)
         manualOverride = false
         lossFrameCount = 0
         smoothedArea = -1f
@@ -165,6 +175,5 @@ class ZoomController(
     /** Restore the constructor occupancy default (when the framing coach stops overriding it). */
     fun resetOccupancyTarget() { occupancyTarget = targetFrameOccupancy }
 
-    /** Current zoom level (for pinch gesture to use as baseline). */
     fun getCurrentZoom(): Float = currentZoom
 }

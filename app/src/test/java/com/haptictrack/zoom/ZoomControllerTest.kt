@@ -76,13 +76,13 @@ class ZoomControllerTest {
     }
 
     @Test
-    fun `reset returns to 1x`() {
+    fun `reset adopts the zoom the camera is at`() {
         val box = RectF(0.49f, 0.49f, 0.51f, 0.51f)
         repeat(10) { zoom.calculateZoom(box, 1f, 10f) }
-        zoom.reset()
-        // After reset, a well-framed object should give 1.0
+        zoom.reset(cameraZoom = 2f)
+        // After reset, a well-framed object should hold the camera's zoom
         val box2 = RectF(0.3f, 0.3f, 0.69f, 0.69f) // ~15% area
-        assertEquals(1f, zoom.calculateZoom(box2, 1f, 10f), 0.001f)
+        assertEquals(2f, zoom.calculateZoom(box2, 1f, 10f), 0.001f)
     }
 
     // --- Edge awareness ---
@@ -185,7 +185,7 @@ class ZoomControllerTest {
     fun `reset clears manual override`() {
         zoom.setManualZoom(3f, minZoom = 1f, maxZoom = 5f)
         assertTrue(zoom.manualOverride)
-        zoom.reset()
+        zoom.reset(cameraZoom = 1f)
         assertFalse("Reset should clear manual override", zoom.manualOverride)
         assertEquals(1f, zoom.getCurrentZoom(), 0.001f)
     }
@@ -247,5 +247,53 @@ class ZoomControllerTest {
         val before = zoom.getCurrentZoom()
         repeat(4) { zoom.zoomOutForSearchGradual(minZoom = 1f, maxZoom = 5f) }
         assertEquals("Zoom should not change after reset + 4 frames", before, zoom.getCurrentZoom(), 0.001f)
+    }
+
+    // --- Sync with the camera's applied zoom (#191) ---
+
+    private val wellFramed = RectF(0.3f, 0.3f, 0.69f, 0.69f)
+
+    @Test
+    fun `lock after sync continues from the camera zoom instead of snapping out`() {
+        zoom.syncTo(3f)
+        assertEquals(3f, zoom.calculateZoom(wellFramed, minZoom = 1f, maxZoom = 5f), 0.001f)
+    }
+
+    @Test
+    fun `first zoom step after sync is relative to the camera zoom`() {
+        zoom.syncTo(3f)
+        val small = RectF(0.45f, 0.45f, 0.55f, 0.55f)
+        val result = zoom.calculateZoom(small, minZoom = 1f, maxZoom = 5f)
+        assertTrue("Should ease in from 3x, got $result", result > 3f && result < 3.5f)
+    }
+
+    @Test
+    fun `re-lock after clear keeps the zoom the camera stayed at`() {
+        val small = RectF(0.45f, 0.45f, 0.55f, 0.55f)
+        repeat(60) { zoom.calculateZoom(small, minZoom = 1f, maxZoom = 5f) }
+        val cameraZoom = zoom.getCurrentZoom()
+        assertTrue(cameraZoom > 2f)
+
+        zoom.reset(cameraZoom)
+
+        assertEquals(cameraZoom, zoom.calculateZoom(wellFramed, minZoom = 1f, maxZoom = 5f), 0.001f)
+    }
+
+    @Test
+    fun `lost frames while a lock is pending hold the synced zoom`() {
+        zoom.syncTo(3f)
+        repeat(7) {
+            assertEquals(3f, zoom.zoomOutForSearchGradual(minZoom = 1f, maxZoom = 5f), 0.001f)
+        }
+    }
+
+    @Test
+    fun `search floor follows the synced zoom, not the previous lock`() {
+        zoom.setManualZoom(5f, minZoom = 1f, maxZoom = 5f)
+        zoom.resetLossCounter()
+        zoom.reset(cameraZoom = 1f)
+        repeat(20) {
+            assertEquals(1f, zoom.zoomOutForSearchGradual(minZoom = 1f, maxZoom = 5f), 0.001f)
+        }
     }
 }

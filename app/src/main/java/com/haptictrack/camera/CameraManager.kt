@@ -288,6 +288,10 @@ class CameraManager(private val context: Context) {
         frameReader?.rawFrameEnabled = enabled
     }
 
+    /** Zoom currently applied to the camera — the source of truth for every zoom decision. */
+    val currentZoom: Float
+        get() = gyroStabilizer.zoomRatio.coerceIn(getMinZoom(), getMaxZoom())
+
     fun setZoomTarget(ratio: Float) {
         val clamped = ratio.coerceIn(getMinZoom(), getMaxZoom())
         gyroStabilizer.setZoomTarget(clamped)

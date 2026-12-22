@@ -157,7 +157,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         cameraManager.getMinZoom(),
                         cameraManager.getMaxZoom()
                     ).also { cameraManager.setZoomTarget(it) }
-                } else null
+                } else {
+                    // Auto-zoom isn't driving (idle, sentry, pending sentry lock): follow the camera
+                    // so the next lock starts from the zoom the user is looking at.
+                    cameraManager.currentZoom.also { zoomController.syncTo(it) }
+                }
 
                 // Single updateTrackingStatus call per frame: guidance path or passthrough.
                 val mode = _uiState.value.guidanceMode
@@ -201,7 +205,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         detectedObjects = displayObjects,
                         sourceImageWidth = imgWidth,
                         sourceImageHeight = imgHeight,
-                        currentZoomRatio = targetZoom ?: current.currentZoomRatio,
+                        currentZoomRatio = targetZoom,
                         lockedContour = if (effectiveStatus == TrackingStatus.LOCKED) contour else
                             if (effectiveStatus == TrackingStatus.LOST) current.lockedContour else emptyList(),
                         sentryPhase = sentry?.phase ?: com.haptictrack.tracking.SentryPhase.OFF
@@ -213,7 +217,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             sentry = SentryController(
                 criteria = { _uiState.value.sentryCriteria },
                 setZoomTarget = { cameraManager.setZoomTarget(it) },
-                currentZoom = { cameraManager.gyroStabilizer.zoomRatio },
+                currentZoom = { cameraManager.currentZoom },
                 minZoom = { cameraManager.getMinZoom() },
                 maxZoom = { cameraManager.getMaxZoom() },
                 classify = { obj -> tracker.classifyPersonAttributes(obj.boundingBox) },
@@ -363,8 +367,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
      * (e.g. 1.05 = 5% zoom in, 0.95 = 5% zoom out).
      */
     fun onPinchZoom(scaleFactor: Float) {
-        val currentZoom = zoomController.getCurrentZoom()
-        val newZoom = currentZoom * scaleFactor
+        val newZoom = cameraManager.currentZoom * scaleFactor
         val appliedZoom = zoomController.setManualZoom(
             newZoom, cameraManager.getMinZoom(), cameraManager.getMaxZoom()
         )
@@ -540,13 +543,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             cameraManager.gyroStabilizer.endBenchCapture()
         }
         objectTracker.clearLock()
-        zoomController.reset()
+        val cameraZoom = cameraManager.currentZoom  // clearing leaves the view where it is
+        zoomController.reset(cameraZoom)
         cameraManager.ispTrackerCancel()
         sentry?.onLockCleared()  // re-arm scanning if sentry still on
         guidanceEngine.reset()
         hapticManager.updateTrackingStatus(TrackingStatus.IDLE)
         _uiState.update {
-            TrackingUiState(status = TrackingStatus.IDLE, isRecording = false, captureMode = it.captureMode, stealthMode = it.stealthMode, isReady = it.isReady, ispStabilization = it.ispStabilization, gyroEis = it.gyroEis, gyroStrength = it.gyroStrength, adaptiveEis = it.adaptiveEis, leashEnabled = it.leashEnabled, oisCompensation = it.oisCompensation, translationEis = it.translationEis, horizonLock = it.horizonLock, fhd60Vdis = it.fhd60Vdis, trackingFilter = it.trackingFilter, hapticStrength = it.hapticStrength, sentryEnabled = it.sentryEnabled, sentryCriteria = it.sentryCriteria, sentryPhase = sentry?.phase ?: com.haptictrack.tracking.SentryPhase.OFF, guidanceMode = it.guidanceMode, framingTarget = it.framingTarget)
+            TrackingUiState(status = TrackingStatus.IDLE, isRecording = false, currentZoomRatio = cameraZoom, captureMode = it.captureMode, stealthMode = it.stealthMode, isReady = it.isReady, ispStabilization = it.ispStabilization, gyroEis = it.gyroEis, gyroStrength = it.gyroStrength, adaptiveEis = it.adaptiveEis, leashEnabled = it.leashEnabled, oisCompensation = it.oisCompensation, translationEis = it.translationEis, horizonLock = it.horizonLock, fhd60Vdis = it.fhd60Vdis, trackingFilter = it.trackingFilter, hapticStrength = it.hapticStrength, sentryEnabled = it.sentryEnabled, sentryCriteria = it.sentryCriteria, sentryPhase = sentry?.phase ?: com.haptictrack.tracking.SentryPhase.OFF, guidanceMode = it.guidanceMode, framingTarget = it.framingTarget)
         }
     }
 
