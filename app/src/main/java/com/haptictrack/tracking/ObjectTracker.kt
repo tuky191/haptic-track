@@ -185,6 +185,22 @@ class ObjectTracker(
     }
     private var vtReseatCooldown = 0
 
+    /**
+     * VT re-init while the detector holds the lock by id (#214). Attempts start
+     * [TEMPLATE_CHECK_INTERVAL] frames apart — the cadence at which the lock crop
+     * is already embedded during VT — and double up to VT_REINIT_MAX_DELAY
+     * (bounds the cost to one embed + init per ~5 s on objects VT cannot hold).
+     * VT_REINIT_HEALTHY_FRAMES is ~3 s of tracking: VT dies within 2-3 s on the
+     * objects it cannot hold, so surviving that long means it is working again.
+     */
+    private val VT_REINIT_MAX_DELAY = 160
+    private val VT_REINIT_HEALTHY_FRAMES = 90
+    private val vtReinitBackoff = VtReinitBackoff(
+        baseDelayFrames = TEMPLATE_CHECK_INTERVAL,
+        maxDelayFrames = VT_REINIT_MAX_DELAY,
+        healthyFrames = VT_REINIT_HEALTHY_FRAMES
+    )
+
     private val bboxSmoother = BboxSmoother()
     private val TIGHT_BBOX_INTERVAL = 10
 
@@ -431,6 +447,7 @@ class ObjectTracker(
                 cocoLabel = result.label, reIdEmbedding = result.reIdEmb, faceEmbedding = result.faceEmb)
             visualTracker.init(result.snapshotBmp, result.boundingBox)
             setVtReferenceArea(result.boundingBox.width() * result.boundingBox.height())
+            vtReinitBackoff.reset()
             bboxSmoother.reset()
 
             for (neg in result.sceneNegatives) reacquisition.addSceneNegative(neg)
@@ -496,6 +513,7 @@ class ObjectTracker(
         templateMismatchCount = 0
         vtLockedBoxArea = 0f
         vtReseatCooldown = 0
+        vtReinitBackoff.reset()
         bboxSmoother.reset()
         velocityEstimator.reset()
         pendingEmbeddings?.cancel(true)
@@ -543,6 +561,7 @@ class ObjectTracker(
             if (visualTracker.isActive && reacquisition.isLocked && reacquisition.framesLost == 0) {
                 val vtResult = visualTracker.update(bitmap)
                 if (vtResult != null) {
+                    vtReinitBackoff.onVtFrame()
                     // VT returns coords in rotated-image space; unmap to screen space.
                     // Mutable so the detector-anchor reseat (#110) can swap them to
                     // the detector's box when VT runs away onto background texture.
@@ -1169,6 +1188,27 @@ class ObjectTracker(
                 if (!bboxSmoother.isCompatible(reacqW, reacqH)) {
                     bboxSmoother.reset()
                 }
+            } else if (lockedObject != null && reacquisition.framesLost == 0 &&
+                !visualTracker.isActive && vtReinitBackoff.attemptDue()) {
+                // VT stopped (lost / drift) but the detector still direct-matches
+                // lockedId (#214). The id alone is not identity, so VT restarts
+                // only on a crop that embeds as the lock; otherwise the lock
+                // carries on by id as before and the check is retried later.
+                val box = lockedObject.boundingBox
+                val rotBox = mapToRotated(box.left, box.top, box.right, box.bottom, deviceRotation)
+                val emb = appearanceEmbedder.embedWithFallback(bitmap, rotBox)
+                val body = if (reacquisition.lockedIsPerson && reacquisition.lockedReIdEmbedding != null)
+                    personReId.embed(bitmap, rotBox) else null
+                val verified = reacquisition.matchesLockIdentity(emb, body)
+                if (verified) {
+                    visualTracker.init(bitmap, box)
+                    setVtReferenceArea(box.width() * box.height())
+                    templateMismatchCount = 0
+                    if (!bboxSmoother.isCompatible(box.width(), box.height())) {
+                        bboxSmoother.reset()
+                    }
+                }
+                debugCapture.log("VT_REINIT ${if (verified) "ok" else "refused (identity)"} id=${lockedObject.id} box=[${"%.2f,%.2f,%.2f,%.2f".format(box.left, box.top, box.right, box.bottom)}]")
             }
 
             // Retain the frame for debug capture and future lockOnObject calls.
