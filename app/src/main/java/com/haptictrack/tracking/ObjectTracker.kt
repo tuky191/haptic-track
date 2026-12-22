@@ -345,8 +345,7 @@ class ObjectTracker(
                 // search rather than waiting on VT-confirmed accumulation.
                 val sceneNegs = mutableListOf<FloatArray>()
                 val rosterObservations = mutableListOf<Pair<FloatArray?, FloatArray?>>()
-                for (det in snapshotDetections) {
-                    if (det.id == trackingId) continue
+                for (det in nonLockDetections(snapshotDetections, trackingId, boundingBox, isPerson)) {
                     val rotBox = mapToRotated(det.boundingBox.left, det.boundingBox.top,
                         det.boundingBox.right, det.boundingBox.bottom, snapshotDevRot)
                     val negEmb = appearanceEmbedder.embed(snapshotBmp, rotBox)
@@ -582,9 +581,7 @@ class ObjectTracker(
                         // below, and is also the better reseat target.
                         tracked
                             .filter { det ->
-                                val iou = FrameToFrameTracker.computeIou(det.boundingBox, vtBox)
-                                val sameCategory = (det.label == "person") == lockedIsPerson
-                                (sameCategory && iou > 0.15f) || iou > 0.4f
+                                confirmsLockBox(det.boundingBox, det.label == "person", vtBox, lockedIsPerson)
                             }
                             .minByOrNull { it.boundingBox.width() * it.boundingBox.height() }
                     }
@@ -724,8 +721,9 @@ class ObjectTracker(
                         // measure real device fps cost.
                         if (vtConfirmedFrames % 5 == 0) {
                             val collectRoster = reacquisition.lockedIsPerson
-                            for (det in tracked) {
-                                if (det.id == reacquisition.lockedId) continue
+                            // Exclude the subject by geometry as well as id (#187): its
+                            // FTF id goes stale during VT and is never re-synced.
+                            for (det in nonLockDetections(tracked, reacquisition.lockedId, vtBox, lockedIsPerson)) {
                                 val rotBox = mapToRotated(det.boundingBox.left, det.boundingBox.top,
                                     det.boundingBox.right, det.boundingBox.bottom, deviceRot)
                                 val negEmb = appearanceEmbedder.embed(bitmap, rotBox)
