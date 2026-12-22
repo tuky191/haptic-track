@@ -3,6 +3,7 @@ package com.haptictrack.tracking
 import android.graphics.PointF
 import android.graphics.RectF
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
  * Pure per-frame framing assessment. Given the locked subject geometry + camera roll + the chosen
@@ -86,7 +87,8 @@ class GuidanceEngine {
     private fun deriveCue(
         input: FramingInput, region: RectF, desiredOcc: Float, driftX: Float, driftY: Float,
     ): Cue {
-        if (abs(input.rollDeg) > LEVEL_TOL_DEG) return Cue.LEVEL
+        val holdDeg = (input.rollDeg / 90f).roundToInt() * 90
+        if (abs(input.rollDeg - holdDeg) > LEVEL_TOL_DEG) return Cue.LEVEL
 
         val area = (region.width() * region.height()).coerceAtLeast(1e-6f)
         val occRatio = desiredOcc / area  // >1 = too small, <1 = too big
@@ -94,6 +96,10 @@ class GuidanceEngine {
         val atMinZoom = input.zoomRatio <= input.minZoom + ZOOM_LIMIT_EPS
         if (occRatio > OCC_HIGH && atMaxZoom) return Cue.STEP_CLOSER
         if (occRatio < OCC_LOW && atMinZoom) return Cue.STEP_BACK
+
+        // Region, bullseye and face yaw all assume an upright portrait frame, and detector boxes are
+        // point-reflected in landscape holds (#179), so neither a direction nor HOLD can be trusted.
+        if (holdDeg != 0) return Cue.NONE
 
         // Aim toward the subject. Left/right are the operator's, facing the screen: image-right is
         // their right except for a front-camera frame that is not mirrored.

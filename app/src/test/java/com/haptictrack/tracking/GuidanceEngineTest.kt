@@ -35,6 +35,38 @@ class GuidanceEngineTest {
     @Test fun `tilted camera asks to level first`() {
         assertEquals(Cue.LEVEL, eng.assess(input(roll = 14f)).cue)
     }
+    @Test fun `level cue is relative to the nearest 90 degree hold`() {
+        val centered = RectF(0.35f, 0.18f, 0.65f, 0.78f)
+        for (hold in listOf(0f, 90f, -90f, 180f, -180f)) {
+            for (tilt in listOf(-7f, 0f, 7f)) {
+                val cue = eng.assess(input(subject = centered, roll = hold + tilt)).cue
+                assertTrue("hold=$hold tilt=$tilt gave $cue", cue != Cue.LEVEL)
+            }
+            for (tilt in listOf(-14f, 14f)) {
+                assertEquals("hold=$hold tilt=$tilt", Cue.LEVEL,
+                    eng.assess(input(subject = centered, roll = hold + tilt)).cue)
+            }
+        }
+    }
+    @Test fun `rotated holds stay silent on direction and never claim good framing`() {
+        val centered = RectF(0.35f, 0.18f, 0.65f, 0.78f)
+        for (hold in listOf(90f, -90f, 180f)) {
+            for (box in listOf(centered, leftOfBullseye, rightOfBullseye, aboveBullseye, belowBullseye)) {
+                assertEquals("hold=$hold box=$box", Cue.NONE, eng.assess(input(subject = box, roll = hold)).cue)
+            }
+        }
+    }
+    @Test fun `rotated holds still give distance cues`() {
+        assertEquals(Cue.STEP_CLOSER, eng.assess(input(roll = 90f, zoom = 10f)).cue)
+        assertEquals(Cue.STEP_BACK,
+            eng.assess(input(subject = RectF(0.05f, 0.05f, 0.95f, 0.95f), roll = -90f, zoom = 1f)).cue)
+    }
+    @Test fun `rotated holds ignore face yaw`() {
+        val face = FaceFraming(RectF(0.27f, 0.18f, 0.39f, 0.30f), yawDeg = 50f)
+        val a = eng.assess(input(subject = RectF(0.20f, 0.10f, 0.50f, 1.0f), face = face,
+            target = FramingTarget.FACE_HEAD, roll = 90f))
+        assertEquals(Cue.NONE, a.cue)
+    }
     @Test fun `rear camera aims toward the subject`() {
         assertEquals(Cue.MOVE_LEFT, eng.assess(input(subject = leftOfBullseye)).cue)
         assertEquals(Cue.MOVE_RIGHT, eng.assess(input(subject = rightOfBullseye)).cue)

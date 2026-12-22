@@ -26,7 +26,7 @@ data class FramingInput(
     val status: TrackingStatus,
     val subject: RectF?,        // locked subject bbox; null when not locked
     val face: FaceFraming?,     // locked subject's face; null if none detected
-    val rollDeg: Float,         // camera roll vs gravity (deg); + = tilted clockwise
+    val rollDeg: Float,         // camera roll vs gravity (deg), 0 = upright portrait, ±90 = landscape
     val zoomRatio: Float,
     val minZoom: Float,
     val maxZoom: Float,
