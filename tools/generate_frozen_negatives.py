@@ -18,6 +18,10 @@ Two modes:
 Binary format (FrozenNegatives.kt):
     int32 count, int32 dim, float32[count][dim]  (little-endian, L2-normalized rows)
 
+Next to each .bin a <name>.meta.json records which model produced it (file name +
+SHA-256). FrozenNegativesProvenanceTest compares that with the shipped model, so
+swapping a model without regenerating its pool fails the unit tests (#181).
+
 OSNet usage:
     cd tools && .venv/bin/python generate_frozen_negatives.py \\
         --target osnet \\
@@ -33,6 +37,7 @@ MNV3 usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import random
 import struct
@@ -46,10 +51,14 @@ REPO_ROOT = Path(__file__).parent.parent
 ASSETS_DIR = REPO_ROOT / "app/src/main/assets"
 
 # OSNet config (matches PersonReIdEmbedder.kt)
-OSNET_MODEL = ASSETS_DIR / "osnet_x1_0_market.tflite"
+OSNET_MODEL = ASSETS_DIR / "osnet_x1_0_msmt17.tflite"
 OSNET_HEIGHT = 256
 OSNET_WIDTH = 128
 OSNET_DIM = 512
+# Canonical crop (matches CanonicalCrop.kt + PersonReIdEmbedder.MIN_SOURCE_PIXELS)
+CROP_PADDING = 0.05
+CROP_FILL = (0x7F, 0x7F, 0x7F)
+OSNET_MIN_SOURCE_PIXELS = 16
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
@@ -74,12 +83,21 @@ def is_diverse(emb: np.ndarray, pool: list[np.ndarray], threshold: float) -> boo
     return float(sims.max()) <= threshold
 
 
-def write_asset(path: Path, embeddings: list[np.ndarray], dim: int) -> None:
+def sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def write_asset(path: Path, embeddings: list[np.ndarray], dim: int, model: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("wb") as f:
         f.write(struct.pack("<ii", len(embeddings), dim))
         for emb in embeddings:
             f.write(emb.astype(np.float32).tobytes())
+    path.with_suffix(".meta.json").write_text(json.dumps({
+        "model": model.name,
+        "model_sha256": sha256(model),
+        "pool_sha256": sha256(path),
+    }, indent=2) + "\n")
     size_mb = path.stat().st_size / (1024 * 1024)
     try:
         rel = path.relative_to(REPO_ROOT)
@@ -102,9 +120,31 @@ def load_osnet():
     return interp
 
 
-def osnet_embed(interp, crop: Image.Image) -> np.ndarray:
-    rgb = crop.convert("RGB").resize((OSNET_WIDTH, OSNET_HEIGHT), Image.BILINEAR)
-    arr = np.asarray(rgb, dtype=np.float32) / 255.0
+def canonical_crop(img: Image.Image, box: list[float]) -> Image.Image | None:
+    """Port of CanonicalCropper.prepare(): pad 5%, clamp, aspect-preserving gray
+    letterbox. NEAREST because Android draws with a null Paint (no filtering)."""
+    w, h = img.size
+    l, t, r, b = box
+    if int((r - l) * w) < OSNET_MIN_SOURCE_PIXELS or int((b - t) * h) < OSNET_MIN_SOURCE_PIXELS:
+        return None
+    pad_x, pad_y = CROP_PADDING * (r - l), CROP_PADDING * (b - t)
+    cl = min(max(int((l - pad_x) * w), 0), w - 1)
+    ct = min(max(int((t - pad_y) * h), 0), h - 1)
+    cr = min(max(int((r + pad_x) * w), cl + 1), w)
+    cb = min(max(int((b + pad_y) * h), ct + 1), h)
+    aspect = (cr - cl) / (cb - ct)
+    if aspect > OSNET_WIDTH / OSNET_HEIGHT:
+        draw_w, draw_h = OSNET_WIDTH, max(1, int(OSNET_WIDTH / aspect))
+    else:
+        draw_w, draw_h = max(1, int(OSNET_HEIGHT * aspect)), OSNET_HEIGHT
+    canvas = Image.new("RGB", (OSNET_WIDTH, OSNET_HEIGHT), CROP_FILL)
+    content = img.convert("RGB").crop((cl, ct, cr, cb)).resize((draw_w, draw_h), Image.NEAREST)
+    canvas.paste(content, ((OSNET_WIDTH - draw_w) // 2, (OSNET_HEIGHT - draw_h) // 2))
+    return canvas
+
+
+def osnet_embed(interp, canonical: Image.Image) -> np.ndarray:
+    arr = np.asarray(canonical, dtype=np.float32) / 255.0
     arr = (arr - IMAGENET_MEAN) / IMAGENET_STD
     arr = np.expand_dims(arr, axis=0)  # [1, H, W, 3]
 
@@ -173,15 +213,10 @@ def generate_osnet(source_dirs: list[Path], count: int, diversity: float, seed: 
             break
         try:
             img = Image.open(png)
-            w, h = img.size
-            l = max(0, int(bb[0] * w))
-            t = max(0, int(bb[1] * h))
-            r = min(w, int(bb[2] * w))
-            b = min(h, int(bb[3] * h))
-            if r - l < 10 or b - t < 20:
+            crop = canonical_crop(img, bb)
+            if crop is None:
                 skipped += 1
                 continue
-            crop = img.crop((l, t, r, b))
             emb = osnet_embed(interp, crop)
         except Exception as e:
             print(f"  skip {png.name}: {e}")
@@ -299,6 +334,7 @@ def main() -> int:
         embeddings = generate_osnet(args.source, args.count, args.diversity, args.seed)
         out = args.output or (ASSETS_DIR / "frozen_negatives_osnet.bin")
         dim = OSNET_DIM
+        model = OSNET_MODEL
     else:
         if not MNV3_MODEL.is_file():
             print(f"MNV3 model missing: {MNV3_MODEL}", file=sys.stderr)
@@ -308,13 +344,14 @@ def main() -> int:
                                     args.diversity, args.seed, excludes)
         out = args.output or (ASSETS_DIR / "frozen_negatives_mnv3.bin")
         dim = MNV3_DIM
+        model = MNV3_MODEL
 
     if not embeddings:
         return 1
     if len(embeddings) < args.count:
         print(f"WARNING: only produced {len(embeddings)} / {args.count}. "
               f"Pass more --source dirs or capture more sessions.")
-    write_asset(out, embeddings, dim)
+    write_asset(out, embeddings, dim, model)
     return 0
 
 

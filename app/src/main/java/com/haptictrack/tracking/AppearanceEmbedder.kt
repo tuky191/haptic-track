@@ -32,7 +32,7 @@ class AppearanceEmbedder(
 
     companion object {
         private const val TAG = "AppearEmbed"
-        private const val MODEL_PATH = "mobilenet_v3_large_embedder.tflite"
+        internal const val MODEL_PATH = "mobilenet_v3_large_embedder.tflite"
         /**
          * MobileNetV3 Large native input. We pre-letterbox to this so MediaPipe
          * skips its internal resize and can't silently re-stretch our inputs.

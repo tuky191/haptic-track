@@ -12,7 +12,7 @@ import java.nio.ByteOrder
 /**
  * Person re-identification embedder using OSNet x1.0 (512-dim).
  *
- * Trained on Market-1501 for person re-ID across camera viewpoints.
+ * Trained on MSMT17 for person re-ID across camera viewpoints.
  * Takes a full-body or waist-up person crop and outputs a 512-dim embedding
  * that encodes body shape, proportions, clothing, and appearance.
  *
@@ -38,7 +38,7 @@ class PersonReIdEmbedder(
 
     companion object {
         private const val TAG = "PersonReId"
-        private const val MODEL_ASSET = "osnet_x1_0_msmt17.tflite"
+        internal const val MODEL_ASSET = "osnet_x1_0_msmt17.tflite"
         const val INPUT_HEIGHT = 256
         const val INPUT_WIDTH = 128
         private const val EMBEDDING_DIM = 512

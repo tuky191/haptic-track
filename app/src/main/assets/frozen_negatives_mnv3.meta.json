@@ -1,0 +1,5 @@
+{
+  "model": "mobilenet_v3_large_embedder.tflite",
+  "model_sha256": "11af3c560dfeed7737cb4c03c23bf52a8403020784192d4dea0b74862a12828d",
+  "pool_sha256": "476443421978707e6d12f01feab481d42e227f488e6dc64ee0a2f5e6e6d2499d"
+}
