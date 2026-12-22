@@ -3,7 +3,6 @@ package com.haptictrack.ui
 import android.app.Application
 import android.graphics.RectF
 import android.util.Log
-import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.LifecycleOwner
@@ -280,7 +279,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (tapped != null) {
             objectTracker.lockOnObject(tapped.id, tapped.boundingBox, tapped.label)
             _uiState.update { it.copy(status = TrackingStatus.LOCKED, trackedObject = tapped) }
-            if (!_uiState.value.isRecording) toggleRecording()
+            if (!recordingManager.isRecording) toggleRecording()
             // ISP tracker probe: register the same box with the Qualcomm hardware
             // tracker for side-by-side comparison (logcat tag IspTracker)
             cameraManager.ispTrackerRegister(tapped.boundingBox, cameraManager.gyroStabilizer.zoomRatio)
@@ -291,7 +290,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
      *  (the next frame's normal flow reflects LOCKED once the async lock applies). */
     private fun sentryLock(obj: TrackedObject) {
         objectTracker.lockOnObject(obj.id, obj.boundingBox, obj.label)
-        if (!_uiState.value.isRecording) toggleRecording()
+        if (!recordingManager.isRecording) toggleRecording()
         Log.i(TAG, "Sentry auto-locked person id=${obj.id}")
     }
 
@@ -391,7 +390,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (!isTrackerReady) return
         val state = _uiState.value
 
-        if (state.isRecording) {
+        if (recordingManager.isRecording) {
             // Recording → stop recording (toggleRecording also clears tracking)
             toggleRecording()
             return
@@ -568,26 +567,25 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             ).also { it.mkdirs() }
             cameraManager.gyroStabilizer.startBenchCapture(benchDir)
 
-            recordingManager.startRecording(cameraManager.videoCapture) { event ->
-                when (event) {
-                    is VideoRecordEvent.Start ->
-                        _uiState.update { it.copy(isRecording = true, recordingError = false) }
-                    is VideoRecordEvent.Finalize -> {
+            recordingManager.startRecording(
+                cameraManager.videoCapture,
+                onStarted = { _uiState.update { it.copy(isRecording = true, recordingError = false) } },
+                onFinalized = { event, isLatest, failed ->
+                    if (event.hasError()) {
+                        Log.w("Recording", "Finalize error=${event.error} failed=$failed: ${event.cause?.message}")
+                    }
+                    // A failure means the recording died unexpectedly (screen-off teardown, mic
+                    // revoked, storage full). Surface it loudly so a hands-free failure isn't silent.
+                    // Don't alarm if we're backgrounded — that teardown is the user's own
+                    // doing (home/app-switch), not a failure they need buzzed about.
+                    if (failed && appForeground) hapticManager.recordingFailureAlert()
+                    // The UI flag and bench capture already belong to a newer recording otherwise.
+                    if (isLatest) {
                         cameraManager.gyroStabilizer.endBenchCapture()
-                        // A clean user stop finalizes with ERROR_NONE; any error here means the
-                        // recording died unexpectedly (screen-off teardown, mic revoked, storage
-                        // full). Surface it loudly so a hands-free failure isn't silent.
-                        val errored = event.hasError()
-                        if (errored) {
-                            android.util.Log.w("Recording", "Finalize error=${event.error}: ${event.cause?.message}")
-                            // Don't alarm if we're backgrounded — that teardown is the user's own
-                            // doing (home/app-switch), not a failure they need buzzed about.
-                            if (appForeground) hapticManager.recordingFailureAlert()
-                        }
-                        _uiState.update { it.copy(isRecording = false, recordingError = errored) }
+                        _uiState.update { it.copy(isRecording = false, recordingError = failed) }
                     }
                 }
-            }
+            )
         }
     }
 
