@@ -1765,6 +1765,116 @@ class ReacquisitionEngineTest {
             engine.scoreCandidate(midSim, engine.lastKnownBox!!))
     }
 
+    // --- Lock-slot body augmentation gate (#188) ---
+
+    private fun axis(i: Int, n: Int = 32): FloatArray = FloatArray(n).also { it[i] = 1f }
+
+    /** Unit vector with cosine [alpha] to axis [a], remainder on axis [b]. */
+    private fun blend(a: Int, b: Int, alpha: Float, n: Int = 32): FloatArray =
+        FloatArray(n).also { it[a] = alpha; it[b] = kotlin.math.sqrt(1f - alpha * alpha) }
+
+    private fun lockPersonWithBody(body: FloatArray) {
+        engine.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "person",
+            listOf(floatArrayOf(1f, 0f)), null, cocoLabel = "person", reIdEmbedding = body)
+    }
+
+    @Test
+    fun `body sample of a bystander does not enter the lock slot`() {
+        // VT slid onto a bystander already in the roster. Their body sits in the
+        // on-device different-person band (0.6 to the lock seed).
+        lockPersonWithBody(axis(0))
+        val bystander = blend(0, 1, 0.6f)
+        assertNotNull(engine.observePerson(null, bystander))
+
+        assertFalse(engine.augmentLockReId(bystander))
+
+        // The roster must still be able to tell the bystander from the lock:
+        // this is the ROSTER_REJECT condition in scoreCandidate.
+        val lockBody = engine.roster.lockMatch(null, bystander).second
+        val other = engine.roster.bestNonLockSlotMatch(null, bystander)!!.bodySim
+        assertEquals(1, engine.roster.lockSlot!!.bodyGallery.size)
+        assertTrue("bystander still beats lock by the reject margin (lock=$lockBody other=$other)",
+            other >= ReacquisitionEngine.ROSTER_REJECT_FLOOR &&
+                other > lockBody + ReacquisitionEngine.ROSTER_REJECT_MARGIN)
+    }
+
+    @Test
+    fun `body sample of an unseen different person does not enter the lock slot`() {
+        lockPersonWithBody(axis(0))
+        assertFalse(engine.augmentLockReId(blend(0, 1, 0.6f)))
+        assertEquals(1, engine.roster.lockSlot!!.bodyGallery.size)
+    }
+
+    @Test
+    fun `body sample closer to a known bystander than to the lock seed is refused`() {
+        lockPersonWithBody(axis(0))
+        // Bystander at 0.4 to the seed; the sample is 0.75 to the seed but 0.91
+        // to the bystander.
+        assertNotNull(engine.observePerson(null, blend(0, 1, 0.4f)))
+        assertFalse(engine.augmentLockReId(blend(0, 1, 0.75f)))
+        assertEquals(1, engine.roster.lockSlot!!.bodyGallery.size)
+    }
+
+    @Test
+    fun `body sample of the locked person in a new pose augments the lock slot`() {
+        lockPersonWithBody(axis(0))
+        assertNotNull(engine.observePerson(null, axis(5)))
+        assertTrue(engine.augmentLockReId(blend(0, 1, 0.8f)))
+        assertEquals(2, engine.roster.lockSlot!!.bodyGallery.size)
+    }
+
+    // --- Lock identity check for tracker (re)initialisation (#186, #214) ---
+
+    /** Full lock-time gallery ([LOCK_AUGMENTATION_COUNT] views, pairwise cosine
+     *  >= 0.8), so lockSelfFloor clamps to 0.40. */
+    private fun lockWithGallery(label: String, body: FloatArray? = null) {
+        engine.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), label,
+            listOf(axis(0), blend(0, 1, 0.8f), axis(0), axis(0), axis(0)),
+            null, cocoLabel = label, reIdEmbedding = body)
+        assertEquals(LOCK_AUGMENTATION_COUNT, engine.embeddingGallery.size)
+        assertEquals(ReacquisitionEngine.LOCK_SELF_FLOOR_MAX, engine.lockSelfFloor, 1e-6f)
+    }
+
+    @Test
+    fun `crop resembling the lock-time gallery passes the identity check`() {
+        lockWithGallery("chair")
+        assertTrue(engine.matchesLockIdentity(blend(0, 2, 0.6f), body = null))
+    }
+
+    @Test
+    fun `crop below the lock self floor fails the identity check`() {
+        lockWithGallery("chair")
+        assertFalse(engine.matchesLockIdentity(blend(0, 2, 0.3f), body = null))
+    }
+
+    @Test
+    fun `accumulated gallery entries do not vouch for a crop`() {
+        // A drifted crop that got into the accumulated part of the gallery must
+        // not make later crops of the same wrong object pass.
+        lockWithGallery("chair")
+        engine.addEmbedding(axis(7))
+        assertFalse(engine.matchesLockIdentity(axis(7), body = null))
+    }
+
+    @Test
+    fun `person crop needs the body to match the lock, not just generic appearance`() {
+        // Child standing in front of the locked adult: MNV3 says "a person"
+        // (well above the floor) but OSNet is in the different-person band.
+        lockWithGallery("person", body = axis(0))
+        val looksLikeAPerson = blend(0, 2, 0.7f)
+        assertFalse(engine.matchesLockIdentity(looksLikeAPerson, body = blend(0, 1, 0.6f)))
+        assertFalse(engine.matchesLockIdentity(looksLikeAPerson, body = null))
+        assertTrue(engine.matchesLockIdentity(looksLikeAPerson, body = blend(0, 1, 0.8f)))
+    }
+
+    @Test
+    fun `identity check fails without a crop embedding or a gallery`() {
+        lockWithGallery("chair")
+        assertFalse(engine.matchesLockIdentity(null, body = null))
+        engine.lock(43, RectF(0.4f, 0.4f, 0.6f, 0.6f), "chair")
+        assertFalse(engine.matchesLockIdentity(axis(0), body = null))
+    }
+
     /** Feed the same detections for N frames to satisfy tentative confirmation. */
     private fun processFramesUntilReacquire(
         detections: List<TrackedObject>,

@@ -691,11 +691,48 @@ class ReacquisitionEngine(
      *  the lock body gallery stays at one entry from [seedLock] while non-lock
      *  slots accumulate per-frame observations — creating an asymmetric
      *  disadvantage at [ROSTER_REJECT] time. Doesn't touch [lockedReIdEmbedding]
-     *  (anchor for raw-cosine paths) — only the roster's lock-slot gallery. */
-    fun augmentLockReId(embedding: FloatArray) {
-        if (_roster.lockSlot == null) return
+     *  (anchor for raw-cosine paths) — only the roster's lock-slot gallery.
+     *  Samples that fail [isLockBody] are refused (#188).
+     *  @return whether the sample was added. */
+    fun augmentLockReId(embedding: FloatArray): Boolean {
+        if (_roster.lockSlot == null) return false
+        if (!isLockBody(embedding)) {
+            dualLog(Log.DEBUG, "LOCK_REID skip seedSim=${fmtF(cosineSimilarity(lockedReIdEmbedding ?: embedding, embedding))} bestNonLock=${fmtF(_roster.bestNonLockMatch(null, embedding).second)}")
+            return false
+        }
         _roster.augmentLock(face = null, body = embedding, frameIdx = ++_observationFrame)
         _liveStatsDirty = true
+        return true
+    }
+
+    /**
+     * Identity gate for a body embedding taken from the tracker's box rather
+     * than from a scored candidate (#188). Mirrors the appearance accumulator's
+     * `lockSim > lockSelfFloor` clause: compare against the lock-time seed only,
+     * never against samples accumulated since. The floor is the roster's own
+     * rule for fusing a body into a tracklet ([SessionRoster.BODY_MERGE_THRESHOLD])
+     * — [lockSelfFloor] is an MNV3 quantity and sits below OSNet's
+     * different-person band. The sample must also be closer to the seed than
+     * to every known non-lock person.
+     */
+    internal fun isLockBody(body: FloatArray): Boolean {
+        val seed = lockedReIdEmbedding ?: return false
+        val seedSim = cosineSimilarity(seed, body)
+        return seedSim >= SessionRoster.BODY_MERGE_THRESHOLD &&
+            seedSim > _roster.bestNonLockMatch(null, body).second
+    }
+
+    /**
+     * Whether a crop the tracker is about to be (re)initialised on is the lock
+     * (#186): its appearance must clear the same lock-time-gallery floor the
+     * gallery accumulator uses, and for a person lock with a body seed its body
+     * embedding must pass [isLockBody]. False when identity cannot be checked.
+     */
+    internal fun matchesLockIdentity(appearance: FloatArray?, body: FloatArray?): Boolean {
+        if (appearance == null || !hasEmbeddings) return false
+        if (bestLockGallerySimilarity(appearance) <= lockSelfFloor) return false
+        if (lockedIsPerson && lockedReIdEmbedding != null) return body != null && isLockBody(body)
+        return true
     }
 
     /** Add a new embedding to the gallery (e.g. from a confirmed visual tracker frame). */

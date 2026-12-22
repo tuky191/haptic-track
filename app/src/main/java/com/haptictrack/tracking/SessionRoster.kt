@@ -27,7 +27,7 @@ import android.util.Log
  * - **Lock-near filter.** Observations whose face/body match the lock too
  *   strongly are dropped — they are duplicate detections of the lock itself.
  * - **Bounded gallery.** Each tracklet keeps at most [MAX_GALLERY_PER_SLOT]
- *   embeddings per modality (FIFO). The roster caps at [MAX_SLOTS] tracklets,
+ *   embeddings per modality (FIFO; the lock slot keeps its seed). The roster caps at [MAX_SLOTS] tracklets,
  *   evicting LRU when exceeded.
  *
  * Thread-safety: mutation methods ([seedLock], [augmentLock], [observePerson],
@@ -99,13 +99,17 @@ class SessionRoster {
             return best
         }
 
+        // The lock slot's first entry per modality is its lock-time seed, the
+        // only sample known to be the locked person: evict from index 1 (#188).
+        private val evictIndex: Int get() = if (isLock) 1 else 0
+
         internal fun pushFace(face: FloatArray) {
-            if (faceGallery.size >= MAX_GALLERY_PER_SLOT) faceGallery.removeAt(0)
+            if (faceGallery.size >= MAX_GALLERY_PER_SLOT) faceGallery.removeAt(evictIndex)
             faceGallery.add(face.copyOf())
         }
 
         internal fun pushBody(body: FloatArray) {
-            if (bodyGallery.size >= MAX_GALLERY_PER_SLOT) bodyGallery.removeAt(0)
+            if (bodyGallery.size >= MAX_GALLERY_PER_SLOT) bodyGallery.removeAt(evictIndex)
             bodyGallery.add(body.copyOf())
         }
     }

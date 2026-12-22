@@ -95,6 +95,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.update { it.copy(loadingStatus = status) }
             })
             tracker.deviceRotationProvider = { orientationListener.deviceRotation }
+            tracker.zoomRatioProvider = { cameraManager.gyroStabilizer.zoomRatio }
             // A lost lock that times out otherwise pins status in LOST forever and the sentry
             // never rescans. On give-up, reset to IDLE (which re-arms the sentry) — posted to the
             // main thread and guarded so a fresh re-lock isn't clobbered.
