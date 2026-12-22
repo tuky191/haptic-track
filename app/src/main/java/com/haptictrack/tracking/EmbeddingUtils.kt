@@ -238,7 +238,17 @@ class OnlineClassifier {
 
     /**
      * Train on positive (gallery) and negative (scene) embeddings.
-     * Uses mini-batch gradient descent with L2 regularization.
+     * Full-batch gradient descent with L2 regularization on a class-balanced
+     * loss: each class contributes half of the total sample weight regardless
+     * of how many examples it has.
+     *
+     * Why balanced (#183): callers read [predict] on an absolute scale (a
+     * score term in [0,1], a `>= 0.8` confidence check). With an unweighted
+     * loss and the production 5-positive vs 100-frozen-negative cold start,
+     * the bias converged to the class prior and the output never left it:
+     * the gallery's own embeddings scored 0.12-0.18 and every logged `cls=`
+     * was below 0.2. For equal class sizes the weights reduce to `1 / n`,
+     * i.e. exactly the previous update.
      */
     fun train(positives: List<FloatArray>, negatives: List<FloatArray>,
               iterations: Int = 80, learningRate: Float = 0.5f, l2Lambda: Float = 0.01f) {
@@ -250,28 +260,31 @@ class OnlineClassifier {
         val w = FloatArray(dim) // zero-initialized
         var b = 0f
 
-        // Combine into training set with labels
-        val data = positives.map { Pair(it, 1f) } + negatives.map { Pair(it, 0f) }
+        // Combine into training set with labels + per-sample class weights
+        val posWeight = 0.5f / positives.size
+        val negWeight = 0.5f / negatives.size
+        val data = positives.map { Triple(it, 1f, posWeight) } +
+            negatives.map { Triple(it, 0f, negWeight) }
 
         for (iter in 0 until iterations) {
             var gradB = 0f
             val gradW = FloatArray(dim)
-            for ((x, y) in data) {
+            for ((x, y, sampleWeight) in data) {
                 // Forward: sigmoid(w·x + b)
                 var z = b
                 for (i in 0 until dim) z += w[i] * x[i]
                 val pred = 1f / (1f + kotlin.math.exp(-z.coerceIn(-10f, 10f)))
 
                 // Gradient of binary cross-entropy
-                val err = pred - y
+                val err = (pred - y) * sampleWeight
                 gradB += err
                 for (i in 0 until dim) gradW[i] += err * x[i]
             }
 
-            val n = data.size.toFloat()
-            b -= learningRate * (gradB / n)
+            // Sample weights sum to 1, so the gradients are already means.
+            b -= learningRate * gradB
             for (i in 0 until dim) {
-                w[i] -= learningRate * (gradW[i] / n + l2Lambda * w[i])
+                w[i] -= learningRate * (gradW[i] + l2Lambda * w[i])
             }
         }
 

@@ -1701,6 +1701,85 @@ class ReacquisitionEngineTest {
         assertFalse("Classifier should be cleared after new lock", engine.classifierTrained)
     }
 
+    // --- Classifier retrain trigger + calibration (#183) ---
+
+    @Test
+    fun `classifier retrains on new gallery entries after frozen cold start (#183)`() {
+        // Production shape: 5 lock-time positives, 100 frozen negatives.
+        val gallery = (0..4).map { floatArrayOf(1f, 0f, it * 0.01f, 0f) }
+        val frozen = (0..99).map { i -> floatArrayOf(0f, 1f, i * 0.001f, 0f) }
+        val e = ReacquisitionEngine(frozenNegativesMobileNet = frozen)
+        e.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "cup", gallery)
+        assertTrue(e.classifierTrained)
+
+        // A new view of the object the lock-time gallery doesn't cover.
+        val newView = floatArrayOf(0f, 0f, 0f, 1f)
+        val before = e.classifierScore(newView)
+        repeat(7) { i -> e.addEmbedding(floatArrayOf(0f, 0f, i * 0.01f, 1f)) }
+        val after = e.classifierScore(newView)
+
+        // Old trigger: (12 + 0) - (5 + 100) < 2 → never retrained, after == before.
+        assertTrue("Accumulated gallery views must reach the classifier: before=$before after=$after",
+            after > before + 0.2f)
+    }
+
+    @Test
+    fun `classifier retrains on live scene negatives after frozen cold start (#183)`() {
+        val gallery = (0..4).map { floatArrayOf(1f, 0f, it * 0.01f, 0f) }
+        val frozen = (0..99).map { i -> floatArrayOf(0f, 1f, i * 0.001f, 0f) }
+        val e = ReacquisitionEngine(frozenNegativesMobileNet = frozen)
+        e.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "cup", gallery)
+
+        // A scene distractor the frozen pool knows nothing about (sim 0.6 to the lock).
+        val distractor = floatArrayOf(0.6f, 0f, 0f, 0.8f)
+        val before = e.classifierScore(distractor)
+        repeat(10) { i -> e.addSceneNegative(floatArrayOf(0.6f, 0f, i * 0.001f, 0.8f)) }
+        val after = e.classifierScore(distractor)
+
+        assertTrue("Live scene negatives must reach the classifier: before=$before after=$after",
+            after < before)
+        // The lock itself must still score as the lock.
+        assertTrue(e.classifierScore(gallery[0]) > after)
+    }
+
+    @Test
+    fun `classifier retrains when capped negative list changes content (#183)`() {
+        // No frozen pool. The negative FIFO is capped at MAX_NEGATIVE_EXAMPLES, so
+        // once full its size is constant while its contents keep changing.
+        val gallery = (0..4).map { floatArrayOf(1f, 0f, it * 0.01f, 0f) }
+        engine.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "cup", gallery)
+        repeat(ReacquisitionEngine.MAX_NEGATIVE_EXAMPLES) { i ->
+            engine.addSceneNegative(floatArrayOf(0f, 1f, i * 0.001f, 0f))
+        }
+        val distractor = floatArrayOf(0.6f, 0f, 0f, 0.8f)
+        val before = engine.classifierScore(distractor)
+
+        // The scene changes: ten new negatives push every old one out.
+        repeat(ReacquisitionEngine.MAX_NEGATIVE_EXAMPLES) { i ->
+            engine.addSceneNegative(floatArrayOf(0.6f, 0f, i * 0.001f, 0.8f))
+        }
+        val after = engine.classifierScore(distractor)
+
+        assertTrue("Distractor now in the negative set must score lower: before=$before after=$after",
+            after < before - 0.2f)
+        assertTrue("Distractor trained as a negative must be below 0.5: $after", after < 0.5f)
+    }
+
+    @Test
+    fun `cold-started classifier is not pinned to the class prior (#183)`() {
+        // 5 positives vs 100 negatives. An unweighted loss lets the bias settle at
+        // the class prior (5/105) so nothing ever scores as "the lock".
+        val gallery = (0..4).map { floatArrayOf(1f, 0f, it * 0.01f, 0f) }
+        val frozen = (0..99).map { i -> floatArrayOf(0f, 1f, i * 0.001f, 0f) }
+        val e = ReacquisitionEngine(frozenNegativesMobileNet = frozen)
+        e.lock(42, RectF(0.4f, 0.4f, 0.6f, 0.6f), "cup", gallery)
+
+        val lockLike = e.classifierScore(floatArrayOf(1f, 0f, 0.02f, 0f))
+        val negLike = e.classifierScore(floatArrayOf(0f, 1f, 0.05f, 0f))
+        assertTrue("Lock-like embedding must score above 0.5: $lockLike", lockLike > 0.5f)
+        assertTrue("Frozen-like embedding must score below 0.5: $negLike", negLike < 0.5f)
+    }
+
     // --- Frozen-negatives / adaptive floor (#68) ---
 
     @Test

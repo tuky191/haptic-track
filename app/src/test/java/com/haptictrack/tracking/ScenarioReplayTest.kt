@@ -643,4 +643,51 @@ class ScenarioReplayTest {
 
         return ReplayResult(engine, events, framesTracked, framesJson.length())
     }
+
+    // --- #183: classifier calibration on real embeddings, production configuration ---
+
+    /** The bundled frozen-negatives asset, as [ReacquisitionEngine.create] loads it. */
+    private fun loadFrozenMnv3(): List<FloatArray> {
+        val bytes = java.io.File("src/main/assets/frozen_negatives_mnv3.bin").readBytes()
+        val buf = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        val count = buf.int
+        val dim = buf.int
+        return (0 until count).map { FloatArray(dim) { buf.float } }
+    }
+
+    @Test
+    fun `mouse cascade - cold-start classifier separates mouse from desk objects (#183)`() {
+        val scenario = loadScenario("mouse_cascade_reacquisition.json")
+        val engine = ReacquisitionEngine(frozenNegativesMobileNet = loadFrozenMnv3())
+        val lockJson = scenario.getJSONObject("lock")
+        val gallery = (0 until lockJson.getJSONArray("embeddings").length()).map {
+            base64ToFloatArray(lockJson.getJSONArray("embeddings").getString(it))
+        }
+        engine.lock(lockJson.getInt("trackingId"), jsonToBox(lockJson.getJSONArray("boundingBox")),
+            lockJson.getString("label"), gallery)
+        assertTrue(engine.classifierTrained)
+
+        val mouse = mutableListOf<Float>()
+        val other = mutableListOf<Float>()
+        val frames = scenario.getJSONArray("frames")
+        for (i in 0 until frames.length()) {
+            val dets = frames.getJSONObject(i).getJSONArray("detections")
+            for (j in 0 until dets.length()) {
+                val d = jsonToTrackedObject(dets.getJSONObject(j))
+                val emb = d.embedding ?: continue
+                val p = engine.classifierScore(emb)
+                if (d.label == "mouse") mouse.add(p) else if (d.label != "person") other.add(p)
+            }
+        }
+        fun median(xs: List<Float>) = xs.sorted()[xs.size / 2]
+        val galleryMin = gallery.minOf { engine.classifierScore(it) }
+
+        // Pre-fix: gallery self-score 0.18, mouse median 0.15, others 0.08 — all
+        // pinned at the 5:100 class prior, on a term weighted 0.25 of the score.
+        assertTrue("Lock gallery must score as the lock: min=$galleryMin", galleryMin > 0.5f)
+        assertTrue("Mouse detections should mostly score as the lock: median=${median(mouse)}",
+            median(mouse) > 0.5f)
+        assertTrue("Keyboard/tv detections should mostly score as not-the-lock: median=${median(other)}",
+            median(other) < 0.5f)
+    }
 }

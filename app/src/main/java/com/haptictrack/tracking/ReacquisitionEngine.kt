@@ -142,6 +142,8 @@ class ReacquisitionEngine(
          * with `gradB / n` normalization the positive class gets undertrained.
          * 100 negatives keeps the imbalance to 20:1, which the existing L2
          * regularization handles. Also bounds train time at lock to ~10ms.
+         * (#183: the 20:1 imbalance still pinned the output at the class prior;
+         * [OnlineClassifier.train] now uses a class-balanced loss.)
          * Reviewer flag #3 on PR #79.
          */
         const val CLASSIFIER_COLD_START_NEGATIVES = 100
@@ -301,28 +303,47 @@ class ReacquisitionEngine(
 
     /** Online classifier trained from gallery (positives) + scene negatives. */
     private val _classifier = OnlineClassifier()
-    val classifierTrained: Boolean get() = _classifier.isTrained
+    val classifierTrained: Boolean get() {
+        refreshClassifierIfStale()
+        return _classifier.isTrained
+    }
 
-    /** Retrain classifier when gallery or negatives change enough. */
-    private var _lastTrainPositives = 0
-    private var _lastTrainNegatives = 0
-    private fun maybeRetrainClassifier() {
-        val posCount = _embeddingGallery.size
-        val negCount = _negativeExamples.size
-        // Retrain when we have new data (at least 2 new examples since last train)
-        if (posCount >= 3 && negCount >= 3 &&
-            (posCount + negCount) - (_lastTrainPositives + _lastTrainNegatives) >= 2) {
-            _classifier.train(_embeddingGallery, _negativeExamples)
-            _lastTrainPositives = posCount
-            _lastTrainNegatives = negCount
-            if (_classifier.isTrained) {
-                Log.d(TAG, "Classifier retrained: $posCount positives, $negCount negatives")
-            }
+    /** Frozen negatives the classifier was cold-started with at lock. Kept so
+     *  every retrain sees them next to the live scene negatives (#183). */
+    private var _coldStartNegatives: List<FloatArray> = emptyList()
+
+    /** Set whenever the gallery or the live negatives change; cleared by
+     *  [refreshClassifierIfStale].
+     *
+     *  #183: the old trigger compared list SIZES against the sizes at the last
+     *  train. Two ways that never fired: (1) the cold start recorded its 100
+     *  frozen negatives as "last trained", so gallery (≤12) + live negatives
+     *  (≤10) could never exceed it; (2) both lists are capped FIFOs, so once
+     *  full their contents keep changing while their sizes don't. A dirty flag
+     *  tracks content changes instead. */
+    private var _classifierDirty = false
+
+    /** Retrain on gallery vs (live scene negatives + cold-start frozen sample)
+     *  if either changed since the last train. Lazy on purpose: the classifier
+     *  is only read while searching, and gallery/negatives only change during
+     *  confirmed tracking, so this costs one train per loss instead of one
+     *  per accumulated example on the tracking hot path. */
+    private fun refreshClassifierIfStale() {
+        if (!_classifierDirty) return
+        _classifierDirty = false
+        val negatives = _negativeExamples + _coldStartNegatives
+        _classifier.train(_embeddingGallery, negatives)
+        if (_classifier.isTrained) {
+            Log.d(TAG, "Classifier retrained: ${_embeddingGallery.size} positives, " +
+                "${_negativeExamples.size} live + ${_coldStartNegatives.size} frozen negatives")
         }
     }
 
     /** Classifier prediction for a candidate embedding. Returns [0, 1]. */
-    fun classifierScore(candidate: FloatArray): Float = _classifier.predict(candidate)
+    fun classifierScore(candidate: FloatArray): Float {
+        refreshClassifierIfStale()
+        return _classifier.predict(candidate)
+    }
 
     /** Embeddings of rejected candidates — sharpens identity boundary. */
     private val _negativeExamples = mutableListOf<FloatArray>()
@@ -334,6 +355,7 @@ class ReacquisitionEngine(
         _negativeExamples.add(embedding.copyOf())
         _negativeCentroid = computeCentroid(_negativeExamples)
         _liveStatsDirty = true
+        _classifierDirty = true
     }
 
     // ---------------------------------------------------------------------
@@ -491,7 +513,6 @@ class ReacquisitionEngine(
         // poisons the classifier boundary. Only genuine scene objects (sim < 0.85) qualify.
         if (sim < 0.85f) {
             addNegativeExample(embedding)
-            maybeRetrainClassifier()
             Log.d(TAG, "Scene negative added (sim=${"%.3f".format(sim)}) — total=${_negativeExamples.size}")
         }
     }
@@ -617,8 +638,8 @@ class ReacquisitionEngine(
         _roster.seedLock(face = faceEmbedding, body = reIdEmbedding, frameIdx = 0)
         _observationFrame = 0
         _classifier.clear()
-        _lastTrainPositives = 0
-        _lastTrainNegatives = 0
+        _coldStartNegatives = emptyList()
+        _classifierDirty = false
         lockedColorHistogram = colorHist?.copyOf()
         lockedReIdEmbedding = reIdEmbedding?.copyOf()
         lockedFaceEmbedding = faceEmbedding?.copyOf()
@@ -661,11 +682,8 @@ class ReacquisitionEngine(
                 frozenNegativesMobileNet.shuffled(java.util.Random(trackingId.toLong()))
                     .take(CLASSIFIER_COLD_START_NEGATIVES)
             } else frozenNegativesMobileNet
+            _coldStartNegatives = negSample
             _classifier.train(_embeddingGallery, negSample)
-            if (_classifier.isTrained) {
-                _lastTrainPositives = _embeddingGallery.size
-                _lastTrainNegatives = negSample.size
-            }
         }
 
         val floorStr = buildString {
@@ -710,7 +728,7 @@ class ReacquisitionEngine(
         }
         _embeddingGallery.add(embedding.copyOf())
         recomputeCentroid()
-        maybeRetrainClassifier()
+        _classifierDirty = true
         _liveStatsDirty = true
     }
 
@@ -735,8 +753,8 @@ class ReacquisitionEngine(
         _roster.clear()
         _observationFrame = 0
         _classifier.clear()
-        _lastTrainPositives = 0
-        _lastTrainNegatives = 0
+        _coldStartNegatives = emptyList()
+        _classifierDirty = false
         lockedColorHistogram = null
         lockedReIdEmbedding = null
         lockedFaceEmbedding = null
@@ -811,7 +829,7 @@ class ReacquisitionEngine(
         //   - Classifier trained + confident (P ≥ 0.8): bypass — learned boundary says yes
         //   - Classifier trained + uncertain (P < 0.8): require tentative
         //   - Classifier NOT trained: bypass if z ≥ 1.0 OR raw fallback sim ≥ 0.55
-        val clsP = if (_classifier.isTrained && candidate.embedding != null)
+        val clsP = if (classifierTrained && candidate.embedding != null)
             _classifier.predict(candidate.embedding!!) else -1f
         val geometricOverrideForTentative = overridePasses(
             candidate, sim,
@@ -921,7 +939,7 @@ class ReacquisitionEngine(
                     val marginStr = if (candidate.embedding != null && _negativeExamples.isNotEmpty()) {
                         " margin=${fmtF(prototypeMargin(candidate.embedding!!))}"
                     } else ""
-                    val clsStr = if (_classifier.isTrained && candidate.embedding != null) {
+                    val clsStr = if (classifierTrained && candidate.embedding != null) {
                         " cls=${fmtF(_classifier.predict(candidate.embedding!!))}"
                     } else ""
                     // Z-norm diagnostics (#102 Phase 1) — null when cohort < MIN_COHORT_FOR_ZNORM.
@@ -1254,7 +1272,7 @@ class ReacquisitionEngine(
             // Discriminative scoring: classifier > prototype margin > raw cosine.
             // The classifier learns a decision boundary from positives+negatives.
             // Falls back to prototype margin when classifier isn't trained yet.
-            val clsScore = if (_classifier.isTrained) _classifier.predict(candidate.embedding!!) else -1f
+            val clsScore = if (classifierTrained) _classifier.predict(candidate.embedding!!) else -1f
             val margin = prototypeMargin(candidate.embedding!!)
             val hasDiscriminator = clsScore >= 0f || margin != 0f
 
