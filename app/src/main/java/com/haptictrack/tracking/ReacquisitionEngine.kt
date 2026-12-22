@@ -671,6 +671,10 @@ class ReacquisitionEngine(
         val floorStr = buildString {
             _adaptiveMobileNetFloor?.let { append(" mnv3Floor=${fmtF(it)}") }
             _adaptiveOsnetFloor?.let { append(" osnetFloor=${fmtF(it)}") }
+            // Telemetry for tuning the frozen pool (#181): the lock's similarity to the pool.
+            lockedReIdEmbedding?.let { computeImpostorStats(it, frozenNegativesOsnet) }?.let {
+                append(" osnetPool=${fmtF(it.mean)}/${fmtF(it.std)}/n${it.n}")
+            }
             append(" lockSelfFloor=${fmtF(lockSelfFloor)}")
         }
         dualLog(Log.INFO, "LOCK id=$trackingId label=\"$label\" box=${fmtBox(boundingBox)} size=${fmtF(lastKnownSize)} gallery=${embeddingGallery.size} colorHist=${colorHist != null}$floorStr")
@@ -1038,6 +1042,10 @@ class ReacquisitionEngine(
         // Negatives are still collected during confirmed VT tracking (addSceneNegative
         // with its 0.85 filter handles that).
         if (gateActive && appearanceScore < embeddingFloor) {
+            if (framesLost % 10 == 1) {
+                dualLog(Log.DEBUG, "  FLOOR_REJECT id=${candidate.id} label=\"${candidate.label}\" " +
+                    "${if (hasReId) "reId" else "mnv3"}=${fmtF(appearanceScore)} floor=${fmtF(embeddingFloor)}")
+            }
             return null
         }
 

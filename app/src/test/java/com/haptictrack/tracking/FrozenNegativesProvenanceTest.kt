@@ -3,7 +3,6 @@ package com.haptictrack.tracking
 import android.content.Context
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
-import org.junit.Ignore
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -27,7 +26,6 @@ class FrozenNegativesProvenanceTest {
     fun `mnv3 pool was built with the shipped model`() =
         assertBuiltWith("frozen_negatives_mnv3", AppearanceEmbedder.MODEL_PATH)
 
-    @Ignore("#181: the bundled pool is from osnet_x1_0_market and its source images are gone. Enable once regenerated.")
     @Test
     fun `osnet pool was built with the shipped model`() =
         assertBuiltWith("frozen_negatives_osnet", PersonReIdEmbedder.MODEL_ASSET)

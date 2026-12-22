@@ -1,5 +1,5 @@
 {
-  "model": "osnet_x1_0_market.tflite",
-  "model_sha256": "b8630b79a4447d517efa1c44b5b6d7ea2ce2d18801743622427521ad5bb3e266",
-  "pool_sha256": "4e2a807ed7fe53e686b952b2c874d6747b1176be5daa3672443c3d81ccea4efb"
+  "model": "osnet_x1_0_msmt17.tflite",
+  "model_sha256": "3d857fdf230bf086df29b36c7fd49d461f95cdeaae316b5275aec81bb977e862",
+  "pool_sha256": "70b0b273afb1525bdb48f47264452efc29c842df8f5e8bb7269e0969541f37c9"
 }
