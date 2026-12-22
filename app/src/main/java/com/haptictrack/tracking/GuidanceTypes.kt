@@ -38,15 +38,17 @@ data class FramingInput(
     val frontFrameMirrored: Boolean = true,
 )
 
-/** Result of one assessment. driftX/driftY are regionCenter→bullseye in [-1,1] (for haptics). */
+/** Result of one assessment. cues = every true correction, highest priority first. driftX/driftY are regionCenter→bullseye in [-1,1] (for haptics). */
 data class FramingAssessment(
-    val cue: Cue,
+    val cues: List<Cue>,
     val bullseye: PointF,
     val desiredOccupancy: Float,
     val driftX: Float,
     val driftY: Float,
     val satisfied: Boolean,
-)
+) {
+    val cue: Cue get() = cues.firstOrNull() ?: Cue.NONE
+}
 
 /**
  * Coarse head yaw from BlazeFace keypoints. When the head turns, the nose tip shifts toward the

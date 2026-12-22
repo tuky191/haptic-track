@@ -67,6 +67,22 @@ class GuidanceEngineTest {
             target = FramingTarget.FACE_HEAD, roll = 90f))
         assertEquals(Cue.NONE, a.cue)
     }
+    @Test fun `all true cues are reported in priority order`() {
+        // Tilted, small at max zoom, right of and below the bullseye.
+        val a = eng.assess(input(subject = RectF(0.80f, 0.80f, 0.90f, 0.90f), roll = 14f, zoom = 10f))
+        assertEquals(listOf(Cue.LEVEL, Cue.STEP_CLOSER, Cue.MOVE_RIGHT, Cue.TILT_DOWN), a.cues)
+        assertEquals(Cue.LEVEL, a.cue)
+    }
+    @Test fun `HOLD is only reported alone`() {
+        assertEquals(listOf(Cue.HOLD), eng.assess(input(subject = RectF(0.35f, 0.18f, 0.65f, 0.78f))).cues)
+    }
+    @Test fun `front camera with a single zoom step still speaks drift for a small subject`() {
+        val e = GuidanceEngine()
+        val cues = e.assess(FramingInput(TrackingStatus.LOCKED, leftOfBullseye, null, 0f, 1f, 1f, 1f,
+            FramingTarget.FULL_BODY, frameTimeMs = 0L, isFrontCamera = true)).cues
+        assertEquals(Cue.STEP_CLOSER, e.throttle(cues, 0L))
+        assertEquals(Cue.MOVE_LEFT, e.throttle(cues, GuidanceEngine.MIN_GAP_MS))
+    }
     @Test fun `rear camera aims toward the subject`() {
         assertEquals(Cue.MOVE_LEFT, eng.assess(input(subject = leftOfBullseye)).cue)
         assertEquals(Cue.MOVE_RIGHT, eng.assess(input(subject = rightOfBullseye)).cue)

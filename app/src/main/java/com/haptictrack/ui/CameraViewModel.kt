@@ -182,7 +182,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     val useBullseye = mode == GuidanceMode.HAPTIC || mode == GuidanceMode.BOTH
                     hapticManager.updateTrackingStatus(effectiveStatus, if (useBullseye) a.driftX else driftX, if (useBullseye) a.driftY else driftY)
                     if (mode == GuidanceMode.VOICE || mode == GuidanceMode.BOTH) {
-                        voiceGuide.speak(guidanceEngine.throttle(a.cue, input.frameTimeMs))
+                        voiceGuide.speak(guidanceEngine.throttle(a.cues, input.frameTimeMs))
                     }
                 } else {
                     zoomController.resetOccupancyTarget()  // don't leak a guidance occupancy into normal auto-zoom
