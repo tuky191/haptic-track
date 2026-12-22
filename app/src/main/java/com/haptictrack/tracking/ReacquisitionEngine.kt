@@ -493,10 +493,22 @@ class ReacquisitionEngine(
     }
 
     /**
-     * Override gate decision: prefer the calibrated z-score; fall back to the raw-
-     * cosine threshold only when z-stats are unavailable (no live cohort and no
-     * frozen pool). Returns true when the embedding evidence is strong enough to
-     * bypass the corresponding hard filter.
+     * Override gate decision. Returns true when the embedding evidence is strong
+     * enough to bypass the corresponding hard filter.
+     *
+     * OSNet path (person candidate, OSNet on both sides): prefer the calibrated
+     * z-score; fall back to the raw-cosine threshold only when z-stats are
+     * unavailable (cohort below [MIN_COHORT_FOR_ZNORM]).
+     *
+     * MobileNetV3 path (#203): the raw-cosine threshold is REQUIRED. The MNV3
+     * cohort is whatever else the detector saw next to the lock — cross-category
+     * furniture, lamps — so its mean sits far below any same-category candidate
+     * and its σ sits at the floor; the ranking code refuses to use that z for
+     * the same reason (see the `hasAppearance` branch in [scoreCandidate]).
+     * Letting it stand in for the raw threshold re-locked a cup after 2 frames
+     * at raw sim 0.42 because z was 7.47. On this path the z-score can still
+     * withhold the override (raw is high, but no higher than the scene's own
+     * impostors); it can no longer grant it.
      */
     private fun overridePasses(
         candidate: TrackedObject,
@@ -505,7 +517,11 @@ class ReacquisitionEngine(
         rawThresh: Float,
     ): Boolean {
         val z = effectiveAppearanceZ(candidate)
-        return if (z != null) z >= zThresh else rawSim >= rawThresh
+        return if (isOnReIdPath(candidate)) {
+            if (z != null) z >= zThresh else rawSim >= rawThresh
+        } else {
+            rawSim >= rawThresh && (z == null || z >= zThresh)
+        }
     }
 
     /** Add a scene negative — an embedding from a non-locked detection seen during tracking.
