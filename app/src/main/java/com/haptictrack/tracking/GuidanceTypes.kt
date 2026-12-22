@@ -32,6 +32,10 @@ data class FramingInput(
     val maxZoom: Float,
     val target: FramingTarget,
     val frameTimeMs: Long,
+    val isFrontCamera: Boolean = false,
+    // Camera2 mirrors front-camera output in SurfaceTexture.getTransformMatrix by default
+    // (OutputConfiguration.MIRROR_MODE_AUTO), and SurfaceTextureFrameReader applies that matrix.
+    val frontFrameMirrored: Boolean = true,
 )
 
 /** Result of one assessment. driftX/driftY are regionCenter→bullseye in [-1,1] (for haptics). */
@@ -64,8 +68,8 @@ fun estimateYawDeg(rightEye: PointF, leftEye: PointF, nose: PointF): Float? {
 fun cuePhrase(cue: Cue): String? = when (cue) {
     Cue.NONE -> null
     Cue.LEVEL -> "level the camera"
-    Cue.MOVE_LEFT -> "move left"
-    Cue.MOVE_RIGHT -> "move right"
+    Cue.MOVE_LEFT -> "pan left"
+    Cue.MOVE_RIGHT -> "pan right"
     Cue.TILT_UP -> "tilt up"
     Cue.TILT_DOWN -> "tilt down"
     Cue.STEP_CLOSER -> "step closer"

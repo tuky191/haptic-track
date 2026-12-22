@@ -175,6 +175,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         maxZoom = cameraManager.getMaxZoom(),
                         target = _uiState.value.framingTarget,
                         frameTimeMs = android.os.SystemClock.elapsedRealtime(),
+                        isFrontCamera = cameraManager.isFrontCamera,
                     )
                     val a = guidanceEngine.assess(input)
                     zoomController.occupancyTarget = a.desiredOccupancy

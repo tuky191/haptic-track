@@ -95,8 +95,11 @@ class GuidanceEngine {
         if (occRatio > OCC_HIGH && atMaxZoom) return Cue.STEP_CLOSER
         if (occRatio < OCC_LOW && atMinZoom) return Cue.STEP_BACK
 
-        if (abs(driftX) > DRIFT_TOL) return if (driftX > 0f) Cue.MOVE_LEFT else Cue.MOVE_RIGHT
-        if (abs(driftY) > DRIFT_TOL) return if (driftY > 0f) Cue.TILT_UP else Cue.TILT_DOWN
+        // Aim toward the subject. Left/right are the operator's, facing the screen: image-right is
+        // their right except for a front-camera frame that is not mirrored.
+        val operatorDriftX = if (input.isFrontCamera && !input.frontFrameMirrored) -driftX else driftX
+        if (abs(driftX) > DRIFT_TOL) return if (operatorDriftX > 0f) Cue.MOVE_RIGHT else Cue.MOVE_LEFT
+        if (abs(driftY) > DRIFT_TOL) return if (driftY > 0f) Cue.TILT_DOWN else Cue.TILT_UP
 
         val yaw = input.face?.yawDeg
         if (yaw != null && abs(yaw) > YAW_PROFILE_DEG && input.target != FramingTarget.FULL_BODY) return Cue.FACING_AWAY

@@ -402,7 +402,7 @@ class GuidanceEngine {
 }
 ```
 
-> **Drift sign note for implementers:** `driftX > 0` means the region is RIGHT of the bullseye, so the operator must aim left → but the *subject* needs to move right in frame, which the operator achieves by panning the phone. We label the cue from the operator's corrective action: region right of target → `MOVE_LEFT` (pan left). The test `subject left of bullseye asks move right` encodes the convention: region left of bullseye (driftX<0) → `MOVE_RIGHT`. Keep `deriveCue` exactly as written so cue text and haptic drift agree.
+> **Drift sign note for implementers (corrected, #189):** the cue is the operator's camera action, and the camera must aim TOWARD the subject: panning right moves the scene left in the frame, tilting down moves it up. So `driftX > 0` (region right of bullseye) → `MOVE_RIGHT` ("pan right"), `driftX < 0` → `MOVE_LEFT`, `driftY > 0` (region below, y grows down) → `TILT_DOWN`, `driftY < 0` → `TILT_UP`. The same table holds for a mirrored front-camera frame (left/right as seen by an operator facing the screen); an unmirrored front frame swaps the horizontal pair only. `driftX`/`driftY` themselves stay image-space for the haptic channel. The code listings above and in Tasks 3 and 5 predate this correction.
 
 - [ ] **Step 4: Run tests to verify they pass**
 
