@@ -30,6 +30,10 @@ import java.nio.ByteOrder
  * Each row is L2-normalized so cosine similarity collapses to a dot product
  * at compare time. Producer (Python) is responsible for normalization.
  *
+ * A pool is only meaningful against the model that produced it: regenerate it with
+ * `tools/generate_frozen_negatives.py` whenever that model changes. The generator
+ * records the model in a `.meta.json` sidecar, checked by FrozenNegativesProvenanceTest.
+ *
  * Asset names: `frozen_negatives_mnv3.bin` (1280-dim), `frozen_negatives_osnet.bin` (512-dim).
  */
 object FrozenNegatives {
