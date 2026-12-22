@@ -1216,7 +1216,7 @@ class ObjectTracker(
         // The rest of the pipeline operates in display-image coords; we remap
         // detector output back to display-image (screen) space via unmapRotation.
         val actualRot = deviceRotationProvider?.invoke() ?: 0
-        val upright = if (actualRot == 0) bitmap else rotateIntoBuffer(bitmap, -actualRot)
+        val upright = if (actualRot == 0) bitmap else rotateIntoBuffer(bitmap, actualRot)
         val uprightW = upright.width
         val uprightH = upright.height
         val mpImage = BitmapImageBuilder(upright).build()
@@ -1244,16 +1244,13 @@ class ObjectTracker(
     }
 
     /**
-     * Rotate [src] by [rotDegrees] into a pooled buffer bitmap, reallocating only
-     * when the target dimensions change (i.e. rotation flipped between 90/270 and
-     * 0/180, or the input resolution changed).
-     *
-     * [rotDegrees] is in {90, 180, 270, -90, -180, -270}; we normalize to 0..359.
+     * Rotate [src] to physical-upright for [deviceRot] into a pooled buffer bitmap,
+     * reallocating only when the target dimensions change (i.e. rotation flipped
+     * between 90/270 and 0/180, or the input resolution changed).
      */
-    private fun rotateIntoBuffer(src: Bitmap, rotDegrees: Int): Bitmap {
-        val rot = ((rotDegrees % 360) + 360) % 360
-        val targetW = if (rot == 90 || rot == 270) src.height else src.width
-        val targetH = if (rot == 90 || rot == 270) src.width else src.height
+    private fun rotateIntoBuffer(src: Bitmap, deviceRot: Int): Bitmap {
+        val targetW = if (deviceRot == 90 || deviceRot == 270) src.height else src.width
+        val targetH = if (deviceRot == 90 || deviceRot == 270) src.width else src.height
 
         var buffer = uprightBuffer
         if (buffer == null || buffer.isRecycled ||
@@ -1265,15 +1262,7 @@ class ObjectTracker(
 
         val canvas = android.graphics.Canvas(buffer)
         canvas.drawColor(android.graphics.Color.BLACK, android.graphics.PorterDuff.Mode.SRC)
-        val matrix = android.graphics.Matrix().apply {
-            postRotate(rot.toFloat(), src.width / 2f, src.height / 2f)
-            // After rotation around the source center, translate so the rotated
-            // image's top-left aligns with the buffer's top-left.
-            val dx = (targetW - src.width) / 2f
-            val dy = (targetH - src.height) / 2f
-            postTranslate(dx, dy)
-        }
-        canvas.drawBitmap(src, matrix, null)
+        canvas.drawBitmap(src, uprightMatrix(src.width, src.height, deviceRot), null)
         return buffer
     }
 
@@ -1448,6 +1437,22 @@ fun mapFaceToScreen(faceInPerson: RectF, personBox: RectF): RectF {
         personBox.left + faceInPerson.right * w,
         personBox.top + faceInPerson.bottom * h,
     )
+}
+
+/**
+ * Pixel transform from a display-oriented [srcW]x[srcH] frame to the physical-upright
+ * detector input. [unmapRotation] with the same [deviceRot] must be its exact inverse.
+ */
+internal fun uprightMatrix(srcW: Int, srcH: Int, deviceRot: Int): android.graphics.Matrix {
+    val swapsAxes = deviceRot == 90 || deviceRot == 270
+    val targetW = if (swapsAxes) srcH else srcW
+    val targetH = if (swapsAxes) srcW else srcH
+    return android.graphics.Matrix().apply {
+        postRotate(deviceRot.toFloat(), srcW / 2f, srcH / 2f)
+        // After rotation around the source center, translate so the rotated
+        // image's top-left aligns with the target's top-left.
+        postTranslate((targetW - srcW) / 2f, (targetH - srcH) / 2f)
+    }
 }
 
 /**
